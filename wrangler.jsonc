@@ -4,6 +4,9 @@
   "main": ".open-next/worker.js",
   "compatibility_date": "2026-10-31",
   "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "VAPID_PUBLIC_KEY": "BF_BkY46Ydzn_nP8Mu9i9ZsVX8yDLN4QXiQES38kxDDLU-TndlmQwRuixlZZOShHBPIpTlX0qEtr3EBYwDAT79I"
+  },
   "workers_dev": false,
   "routes": [
     {

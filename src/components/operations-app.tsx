@@ -3,29 +3,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import NextImage from "next/image";
 import {
-  Activity, AlarmClock, AlertTriangle, ArrowDownToLine, ArrowRight, Bell, BookOpen, CalendarDays, Check,
-  CheckCircle2, ChevronDown, ClipboardCheck, Clock3, FileText, HardDrive, Headphones, ImagePlus, LayoutDashboard,
-  LogOut, Menu, MessageCircle, Moon, Paperclip, Pencil, Plus, Radio, Reply, Search, Send, Settings2, ShieldCheck, Sparkles, Sun, Trash2, Users, Video, Wrench, X,
+  Activity, AlarmClock, AlertTriangle, ArrowDownToLine, ArrowRight, Bell, BookOpen, CalendarDays, Check, Paperclip,
+  CheckCircle2, ChevronDown, ClipboardCheck, Clock3, FileText, HardDrive, Headphones, LayoutDashboard,
+  BellRing, CheckCheck, LogOut, Menu, MessageCircle, MoreHorizontal, Moon, Move, Pencil, Plus, Radio, Reply, Search, Send, Settings2, ShieldCheck, Sparkles, Sun, Trash2, Users, Video, Wrench, X,
 } from "lucide-react";
 import { can, eventReadiness } from "@/lib/policy.mjs";
 import { CHECKLIST_PROGRAM_PHASES, normalizeChecklistProgramPhase, orderChecklistProgramPhases } from "@/lib/checklist-phases.mjs";
-import type { AppData, AppRole, ChatAttachment, ChatMessage, ChecklistTemplateTask, EquipmentTemplateItem, MediaEvent, Profile, SessionContext, SopContentBlock } from "@/lib/types";
+import type { AppAccessRoleDefinition, AppData, AppRole, ChatAttachment, ChatMessage, ChecklistTemplateTask, EquipmentTemplateItem, MediaEvent, ProductionRoleDefinition, Profile, SessionContext, SopContentBlock } from "@/lib/types";
 import { hasAccessRole, hasManagerAccess } from "@/lib/roles";
-import { fileAsDataUrl, formatFileSize, prepareChatFile } from "@/lib/browser-media";
+import { normalizeBrowserImage } from "@/lib/browser-media";
 
 type PageKey = "dashboard" | "time" | "chat" | "events" | "equipment" | "checklists" | "sops" | "incidents" | "reports" | "notifications" | "settings";
 type AppPayload = { context: SessionContext; data: AppData };
-type TeamAccount = { id: string; fullName: string; email: string; username: string; jobTitle: string; avatarUrl?: string; role: AppRole; accessRoles?: AppRole[]; active: boolean; qualification?: string; createdAt?: string; lastSignInAt: string | null };
-type ModalState = { type: string; id?: string; member?: TeamAccount; username?: string; secret?: string } | null;
+type TeamAccount = { id: string; fullName: string; email: string; username: string; jobTitle: string; avatarUrl?: string; role: AppRole; accessRoles?: AppRole[]; customAccessRoles?: string[]; active: boolean; emailConfirmed?: boolean; qualification?: string; createdAt?: string; lastSignInAt: string | null };
+type ModalState = { type: string; id?: string; date?: string; member?: TeamAccount; username?: string; secret?: string } | null;
 
 const accessRoles: AppRole[] = ["Administrator", "Director", "Videographer", "Video Switcher Operator", "Camera Operator", "PTZ Camera Operator", "Audio Operator", "Equipment Manager", "Video Operator", "Photography"];
 
 const productionPositions = ["Camera Operator", "PTZ Camera Operator", "Video Operator", "Audio Operator", "Equipment Manager", "Photography", "Video Switcher Operator", "Videography", "Director"];
 const categoryDefaults = { events: ["Happy", "Sad", "General"], equipment: ["Camera", "Audio", "Wiring", "Video", "Lighting", "Other"], incidents: ["Equipment damage", "Audio issue", "Video issue", "Stream interruption", "Recording issue", "Network", "Other"], checklists: [...CHECKLIST_PROGRAM_PHASES], sops: ["Production", "Audio", "Video", "Livestream & recording", "Equipment", "Operations", "Safety"] };
+const weekdayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
 function selectedProductionRoles(value?: string) {
   const selected = new Set((value ?? "").split(/\s*[·,;]\s*/).map((role) => role.trim() === "Videographer" ? "Videography" : role.trim()).filter(Boolean));
-  return productionPositions.filter((role) => selected.has(role));
+  return [...selected];
 }
 
 const teamInvitePresets: { id: string; fullName: string; username: string; productionRoles: string[]; accessRoles: AppRole[] }[] = [
@@ -79,6 +80,13 @@ function initials(name: string) { return name.split(/\s+/).slice(0, 2).map((part
 function displayDate(value: string) { return new Date(`${value}T12:00:00`).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" }); }
 function localCalendarDate() { const date = new Date(); return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`; }
 function displayTime(value: string) { const normalized = /^\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(value) ? value.slice(0, 5) : ""; if (!normalized) return "To be confirmed"; const [hour, minute] = normalized.split(":").map(Number); return new Date(2000, 0, 1, hour, minute).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }); }
+function eventAttendanceRoster(data: AppData, eventId: string) {
+  return data.profiles.filter((profile) => profile.active !== false).map((profile) => {
+    const response = data.eventAttendance?.find((item) => item.eventId === eventId && item.userId === profile.id)?.response ?? "Pending";
+    return { id: profile.id, userId: profile.id, roleName: profile.jobTitle || profile.role, response };
+  }).sort((a, b) => data.profiles.find((profile) => profile.id === a.userId)!.fullName.localeCompare(data.profiles.find((profile) => profile.id === b.userId)!.fullName));
+}
+function normalizedProgramTitle(value: string) { return value.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase().replace(/[^a-z0-9]/g, ""); }
 function eventTimeRange(event: MediaEvent) { return event.startTime && event.endTime ? `${displayTime(event.startTime)}–${displayTime(event.endTime)}` : "Time to be confirmed"; }
 function normalizeEventTimeInput(value: unknown) {
   if (typeof value !== "string") return value;
@@ -138,6 +146,14 @@ async function showPhoneAlarmNotification(alarmId: string, description: string) 
     await registration.showNotification(`Alarm: ${description}`, options);
   } catch { /* In-app reminders remain available when system notifications are unavailable. */ }
 }
+async function dismissPhoneAlarmNotification(alarmId: string) {
+  if (typeof window === "undefined" || !("serviceWorker" in navigator)) return;
+  try {
+    const registration = await navigator.serviceWorker.ready;
+    const notifications = await registration.getNotifications({ tag: `iac-time-alarm-${alarmId}` });
+    notifications.forEach((notification) => notification.close());
+  } catch { /* The alarm is still cleared from the app if system notifications are unavailable. */ }
+}
 function isStaff(role: AppRole) { return ["Administrator", "Director"].includes(role); }
 function StatusPill({ children, tone = "neutral" }: { children: ReactNode; tone?: string }) { return <span className={`status-pill tone-${tone.toLowerCase().replaceAll(" ", "-")}`}>{children}</span>; }
 function EmptyState({ icon: Icon = FileText, title, detail, action }: { icon?: typeof FileText; title: string; detail: string; action?: ReactNode }) {
@@ -158,20 +174,24 @@ function ProfilePhotoField({ name, personName, initialValue = "" }: { name: stri
   const [processing, setProcessing] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => () => { if (cropSource) URL.revokeObjectURL(cropSource.url); }, [cropSource]);
-  const selectPhoto = (event: ChangeEvent<HTMLInputElement>) => {
+  const selectPhoto = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
     if (!file) return;
-    if (!file.type.startsWith("image/") || file.size > 12 * 1024 * 1024) {
+    if (file.size > 12 * 1024 * 1024) {
       setError("Choose an image smaller than 12 MB.");
-      event.currentTarget.value = "";
       return;
     }
-    const url = URL.createObjectURL(file);
+    let normalizedFile: File;
+    try { normalizedFile = await normalizeBrowserImage(file, 1200); }
+    catch (failure) { setError(failure instanceof Error ? failure.message : "This photo could not be converted."); return; }
+    if (!normalizedFile.type.startsWith("image/")) { setError("Choose a JPG, PNG, or WebP image."); return; }
+    const url = URL.createObjectURL(normalizedFile);
     const image = new Image();
     image.onload = () => {
       if (!image.naturalWidth || !image.naturalHeight) {
         URL.revokeObjectURL(url);
-        setError("This photo could not be opened. Choose a JPG, PNG, or WebP image.");
+        setError("This photo format cannot be opened in this browser. Save it as a JPG, PNG, or WebP image and try again.");
         return;
       }
       setCropSource({ url, width: image.naturalWidth, height: image.naturalHeight });
@@ -182,10 +202,9 @@ function ProfilePhotoField({ name, personName, initialValue = "" }: { name: stri
     };
     image.onerror = () => {
       URL.revokeObjectURL(url);
-      setError("This photo format could not be opened. Choose a JPG, PNG, or WebP image.");
+      setError("This photo format cannot be opened in this browser. Save it as a JPG, PNG, or WebP image and try again.");
     };
     image.src = url;
-    event.currentTarget.value = "";
   };
   const applyCrop = async () => {
     if (!cropSource) return;
@@ -260,9 +279,6 @@ export function OperationsApp() {
   const [teamRefresh, setTeamRefresh] = useState(0);
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
   const [notificationAlert, setNotificationAlert] = useState<{ id: string; title: string; detail: string; alarmId?: string } | null>(null);
-  const [alarmWidgetPosition, setAlarmWidgetPosition] = useState<{ left: number; top: number } | null>(null);
-  const alarmDrag = useRef<{ pointerId: number; startX: number; startY: number; left: number; top: number; moved: boolean } | null>(null);
-  const alarmClickSuppressed = useRef(false);
   const [chatUnread, setChatUnread] = useState<{ userId: string | null; count: number }>({ userId: null, count: 0 });
   const [animatedNavItems, setAnimatedNavItems] = useState<PageKey[]>([]);
   const [loginError, setLoginError] = useState("");
@@ -277,71 +293,15 @@ export function OperationsApp() {
   const darkMode = useSyncExternalStore(subscribeToTheme, getStoredDarkMode, () => false);
 
   useEffect(() => {
-    const frame = window.requestAnimationFrame(() => {
-      try {
-        const saved = window.localStorage.getItem("iac-alarm-widget-position");
-        if (!saved) return;
-        const position = JSON.parse(saved) as { left?: number; top?: number };
-        if (Number.isFinite(position.left) && Number.isFinite(position.top)) setAlarmWidgetPosition({ left: Math.max(8, position.left!), top: Math.max(8, position.top!) });
-      } catch { /* Keep the default corner position when browser storage is unavailable. */ }
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, []);
-  useEffect(() => {
-    if (!alarmWidgetPosition) return;
-    const constrain = () => {
-      const widget = document.querySelector<HTMLButtonElement>(".alarm-countdown-widget");
-      if (!widget) return;
-      const rect = widget.getBoundingClientRect();
-      const bottomClearance = page === "chat" ? 116 : 8;
-      const position = {
-        left: Math.min(Math.max(8, alarmWidgetPosition.left), Math.max(8, window.innerWidth - rect.width - 8)),
-        top: Math.min(Math.max(8, alarmWidgetPosition.top), Math.max(8, window.innerHeight - rect.height - bottomClearance)),
-      };
-      if (position.left !== alarmWidgetPosition.left || position.top !== alarmWidgetPosition.top) {
-        setAlarmWidgetPosition(position);
-        try { window.localStorage.setItem("iac-alarm-widget-position", JSON.stringify(position)); } catch { /* Position remains constrained for this session. */ }
-      }
-    };
-    const frame = window.requestAnimationFrame(constrain);
-    window.addEventListener("resize", constrain);
-    return () => { window.cancelAnimationFrame(frame); window.removeEventListener("resize", constrain); };
-  }, [alarmWidgetPosition, payload?.data.timeAlarms, page]);
-  const startAlarmWidgetDrag = (event: ReactPointerEvent<HTMLButtonElement>) => {
-    if (event.button !== 0) return;
-    const rect = event.currentTarget.getBoundingClientRect();
-    alarmDrag.current = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, left: rect.left, top: rect.top, moved: false };
-    event.currentTarget.setPointerCapture(event.pointerId);
-  };
-  const moveAlarmWidget = (event: ReactPointerEvent<HTMLButtonElement>) => {
-    const drag = alarmDrag.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    const dx = event.clientX - drag.startX; const dy = event.clientY - drag.startY;
-    if (Math.abs(dx) + Math.abs(dy) > 5) drag.moved = true;
-    if (!drag.moved) return;
-    const rect = event.currentTarget.getBoundingClientRect();
-    const left = Math.min(Math.max(8, drag.left + dx), Math.max(8, window.innerWidth - rect.width - 8));
-    const bottomClearance = page === "chat" ? 116 : 8;
-    const top = Math.min(Math.max(8, drag.top + dy), Math.max(8, window.innerHeight - rect.height - bottomClearance));
-    setAlarmWidgetPosition({ left, top });
-  };
-  const endAlarmWidgetDrag = (event: ReactPointerEvent<HTMLButtonElement>) => {
-    const drag = alarmDrag.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    alarmDrag.current = null;
-    if (drag.moved) {
-      alarmClickSuppressed.current = true;
-      const rect = event.currentTarget.getBoundingClientRect();
-      const dx = event.clientX - drag.startX; const dy = event.clientY - drag.startY;
-      const position = {
-        left: Math.min(Math.max(8, drag.left + dx), Math.max(8, window.innerWidth - rect.width - 8)),
-        top: Math.min(Math.max(8, drag.top + dy), Math.max(8, window.innerHeight - rect.height - (page === "chat" ? 116 : 8))),
-      };
-      setAlarmWidgetPosition(position);
-      try { window.localStorage.setItem("iac-alarm-widget-position", JSON.stringify(position)); } catch { /* Position remains movable for this session. */ }
-      window.setTimeout(() => { alarmClickSuppressed.current = false; }, 0);
+    const openChat = () => setPage("chat");
+    const requestedPage = new URLSearchParams(window.location.search).get("open");
+    if (requestedPage === "chat") {
+      openChat();
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.hash}`);
     }
-  };
+    navigator.serviceWorker?.addEventListener("message", openChat);
+    return () => navigator.serviceWorker?.removeEventListener("message", openChat);
+  }, []);
 
   useEffect(() => {
     const updateClock = () => setAlarmDisplayNow(Date.now());
@@ -470,8 +430,7 @@ export function OperationsApp() {
       if (page === "chat" || document.visibilityState !== "visible" || checkingMessages) return;
       checkingMessages = true;
       try {
-        const params = new URLSearchParams({ summary: "1", since: new Date(lastSeen).toISOString() });
-        const response = await fetch(`/api/chat?${params.toString()}`, { cache: "no-store" });
+        const response = await fetch("/api/chat?summary=1", { cache: "no-store" });
         if (!response.ok) return;
         const body = await response.json() as { count?: number };
         setChatUnread({ userId: activeUserId, count: Math.max(0, Number(body.count) || 0) });
@@ -543,8 +502,13 @@ export function OperationsApp() {
 
   useEffect(() => {
     if (!("serviceWorker" in navigator)) return;
-    const onServiceWorkerMessage = (event: MessageEvent<{ type?: string }>) => {
-      if (event.data?.type === "alarm-completed") void load();
+    const onServiceWorkerMessage = (event: MessageEvent<{ type?: string; alarmId?: string }>) => {
+      if (event.data?.type === "alarm-completed" && typeof event.data.alarmId === "string") {
+        const alarmId = event.data.alarmId;
+        setNotificationAlert((current) => current?.alarmId === alarmId ? null : current);
+        void dismissPhoneAlarmNotification(alarmId);
+        void load();
+      }
     };
     navigator.serviceWorker.addEventListener("message", onServiceWorkerMessage);
     return () => navigator.serviceWorker.removeEventListener("message", onServiceWorkerMessage);
@@ -620,9 +584,11 @@ export function OperationsApp() {
     const form = event.currentTarget;
     const formData = new FormData(form);
     const values = Object.fromEntries(formData.entries()) as Record<string, unknown>;
-    if (action === "team_invite" || action === "team_update_member" || action === "team_update_roles") {
+    if (action === "update_member_roles") { values.accessRoles = formData.getAll("accessRoles"); values.customAccessRoles = formData.getAll("customAccessRoles"); }
+    if (action === "team_invite" || action === "team_update_member") {
       values.accessRoles = formData.getAll("accessRoles");
-      if (action !== "team_update_roles") values.jobTitle = formData.getAll("productionRoles").filter((value): value is string => typeof value === "string" && productionPositions.includes(value)).join(" · ");
+      values.customAccessRoles = formData.getAll("customAccessRoles");
+      values.jobTitle = formData.getAll("productionRoles").filter((value): value is string => typeof value === "string").join(" · ");
     }
         if (action === "create_event" || action === "update_event") {
       values.assignedUserIds = formData.getAll("assignedUserIds");
@@ -637,11 +603,12 @@ export function OperationsApp() {
       catch { setNotice({ text: "Check the equipment list and try again.", error: true }); return; }
     }
     if (["report_incident", "update_incident", "complete_own_incident"].includes(action)) values.photos = formData.getAll("photos").filter((value): value is string => typeof value === "string" && value.startsWith("data:image/"));
-    if (action === "create_sop" || action === "update_sop_audience" || action === "save_rich_sop") values.assignedUserIds = formData.getAll("assignedUserIds");
-    if (action === "save_rich_sop") {
-      try { values.content = JSON.parse(String(formData.get("richContent") ?? "[]")); }
-      catch { setNotice({ text: "Review the procedure content and try again.", error: true }); return; }
-      if (modal?.type === "edit-sop") values.sopId = modal.id;
+    if (["create_sop", "update_sop_content", "update_sop_audience"].includes(action)) values.assignedUserIds = formData.getAll("assignedUserIds");
+    if (action === "create_sop" || action === "update_sop_content") {
+      try { values.steps = JSON.parse(String(formData.get("steps") ?? "[]")); }
+      catch { setNotice({ text: "Check the SOP instructions and try again.", error: true }); return; }
+      try { values.contentBlocks = JSON.parse(String(formData.get("contentBlocks") ?? "[]")); }
+      catch { setNotice({ text: "Check the SOP instructions and try again.", error: true }); return; }
     }
     if (action === "create_event") values.timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
     if (action === "update_event") values.timeZone = data.events.find((item) => item.id === String(values.eventId))?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
@@ -659,6 +626,7 @@ export function OperationsApp() {
     if (modal?.type === "edit-asset") values.assetId = modal.id;
     if (modal?.type === "return-equipment") values.loanId = modal.id;
     if (modal?.type === "publish-sop") { values.sopId = modal.id; values.reviewConfirmed = values.reviewConfirmed === true; }
+    if (modal?.type === "edit-sop") values.sopId = modal.id;
     try {
       const result = await run(action, values);
       if (action === "quick_assign_checklist" && typeof values.userId === "string") window.localStorage.setItem(`iac-last-checklist-person-${payload?.context?.user.id ?? "default"}`, values.userId);
@@ -666,7 +634,7 @@ export function OperationsApp() {
         try { window.localStorage.setItem(`iac-last-equipment-person-${payload?.context?.user.id ?? "default"}-${values.templateId}`, values.borrowerId); } catch { /* Remembered selection is optional if browser storage is unavailable. */ }
       }
       if (!(["add_category", "delete_category", "reorder_categories"].includes(action))) setModal(null);
-      if (action.startsWith("team_")) setTeamRefresh((value) => value + 1);
+      if (action.startsWith("team_") || action === "update_member_roles") setTeamRefresh((value) => value + 1);
       if (result.temporaryPassword) setModal({ type: "credential-reveal", username: String(result.username ?? ""), secret: String(result.temporaryPassword) });
       const sheetSyncNotReady = action === "create_asset" && result.sheetSynced === false;
       setNotice({ text: result.temporaryPassword ? "Save these sign-in details and give them to the account owner." : sheetSyncNotReady ? "Equipment was added in the app, but not copied to the Google Sheet. Set up the server-side Sheets connection before adding items you need synced." : actionSuccess(action), error: sheetSyncNotReady });
@@ -675,7 +643,7 @@ export function OperationsApp() {
   };
 
   const doAction = async (action: string, values: Record<string, unknown> = {}) => {
-    try { const result = await run(action, values); const sheetSyncNotReady = action === "create_asset" && result.sheetSynced === false; setNotice({ text: result.temporaryPassword ? "Save the new password and give it to the account owner." : sheetSyncNotReady ? "Equipment was added in the app, but not copied to the Google Sheet. Set up the server-side Sheets connection before adding items you need synced." : actionSuccess(action), error: sheetSyncNotReady }); if (result.temporaryPassword) setModal({ type: "credential-reveal", username: String(result.username ?? ""), secret: String(result.temporaryPassword) }); if (action.startsWith("team_")) setTeamRefresh((value) => value + 1); await load(); }
+    try { const result = await run(action, values); if (action === "complete_time_alarm" && typeof values.alarmId === "string") { const alarmId = values.alarmId; setNotificationAlert((current) => current?.alarmId === alarmId ? null : current); void dismissPhoneAlarmNotification(alarmId); } const sheetSyncNotReady = action === "create_asset" && result.sheetSynced === false; setNotice({ text: result.temporaryPassword ? "Save the new password and give it to the account owner." : sheetSyncNotReady ? "Equipment was added in the app, but not copied to the Google Sheet. Set up the server-side Sheets connection before adding items you need synced." : actionSuccess(action), error: sheetSyncNotReady }); if (result.temporaryPassword) setModal({ type: "credential-reveal", username: String(result.username ?? ""), secret: String(result.temporaryPassword) }); if (action.startsWith("team_") || action === "update_member_roles") setTeamRefresh((value) => value + 1); await load(); }
     catch (error) { setNotice({ text: error instanceof Error ? error.message : "The action could not be completed.", error: true }); }
   };
 
@@ -698,7 +666,7 @@ export function OperationsApp() {
 
   const context = payload?.context;
   const data = payload?.data ?? emptyData;
-  const visibleNotificationAlert = notificationAlert?.alarmId && payload && !data.timeAlarms.some((entry) => entry.id === notificationAlert.alarmId && !entry.completedAt && !entry.cancelledAt)
+  const visibleNotificationAlert = notificationAlert?.alarmId && data.timeAlarms.some((alarm) => alarm.id === notificationAlert.alarmId && (alarm.completedAt || alarm.cancelledAt))
     ? null
     : notificationAlert;
   const allowedNav = useMemo(() => navItems.filter((item) => !item.needs || context?.capabilities.includes(item.needs)), [context]);
@@ -724,18 +692,12 @@ export function OperationsApp() {
     if (navCounts.checklists > previous.checklists) arrived.push("checklists");
     if (navCounts.notifications > previous.notifications) arrived.push("notifications");
     if (!arrived.length) return;
-    const frame = window.requestAnimationFrame(() => {
+    const animationFrame = window.requestAnimationFrame(() => {
       setAnimatedNavItems(arrived);
       if (navAnimationTimer.current !== null) window.clearTimeout(navAnimationTimer.current);
       navAnimationTimer.current = window.setTimeout(() => setAnimatedNavItems([]), 1_250);
     });
-    return () => {
-      window.cancelAnimationFrame(frame);
-      if (navAnimationTimer.current !== null) {
-        window.clearTimeout(navAnimationTimer.current);
-        navAnimationTimer.current = null;
-      }
-    };
+    return () => window.cancelAnimationFrame(animationFrame);
   }, [context?.user.id, navCounts]);
 
   if (loading && !authSettings) return <div className="boot-screen"><BrandMark large /><span className="boot-pulse" />Preparing media operations</div>;
@@ -766,7 +728,7 @@ export function OperationsApp() {
       case "incidents": return <IncidentsPage data={data} user={user} openModal={setModal} run={doAction} />;
       case "reports": return <ReportsPage data={data} user={user} run={doAction} />;
       case "notifications": return <NotificationsPage data={data} user={user} run={doAction} currentTime={currentTime} />;
-      case "settings": return <SettingsPage data={data} context={context} openModal={setModal} refreshKey={teamRefresh} />;
+      case "settings": return <SettingsPage data={data} context={context} openModal={setModal} doAction={doAction} refreshKey={teamRefresh} />;
       default: return null;
     }
   };
@@ -794,11 +756,7 @@ export function OperationsApp() {
         {search.trim() ? <GlobalSearchResults data={data} query={search.trim()} setPage={setPage} clear={() => setSearch("")} /> : renderPage()}
       </main>
     </div>
-    {nextPersonalAlarm && alarmDisplayNow > 0 && <button type="button" className={`alarm-countdown-widget ${page === "chat" ? "is-over-chat" : ""} ${personalAlarmOverdue ? "is-overdue" : ""} ${personalAlarmNearDue ? "is-near-due" : ""} ${personalAlarmCritical ? "is-critical" : ""}`} style={{ "--alarm-hue": alarmCountdownHue(personalAlarmRemainingMs), ...(alarmWidgetPosition ? { left: alarmWidgetPosition.left, top: alarmWidgetPosition.top, right: "auto", bottom: "auto" } : {}) } as CSSProperties} onPointerDown={startAlarmWidgetDrag} onPointerMove={moveAlarmWidget} onPointerUp={endAlarmWidgetDrag} onPointerCancel={endAlarmWidgetDrag} onClick={() => { if (alarmClickSuppressed.current) return; setPage("time"); }} aria-label={`${personalAlarmOverdue ? "Overdue alarm" : "Alarm countdown"}: ${nextPersonalAlarm.description}. Drag to move.`}>
-      <span className="alarm-countdown-widget-icon"><AlarmClock size={19} /></span>
-      <span className="alarm-countdown-widget-copy"><small>{personalAlarmOverdue ? "ALARM OVERDUE" : "TIME REMAINING"}</small><strong>{nextPersonalAlarm.description}</strong><em style={{ "--alarm-hue": alarmCountdownHue(personalAlarmRemainingMs) } as CSSProperties}>{personalAlarmOverdue ? "Task needs completion" : formatAlarmCountdown(nextPersonalAlarm.fireAt, alarmDisplayNow)}</em></span>
-      <ArrowRight size={16} />
-    </button>}
+    {nextPersonalAlarm && alarmDisplayNow > 0 && <AlarmCountdownWidget alarm={nextPersonalAlarm} remainingMs={personalAlarmRemainingMs} nowMs={alarmDisplayNow} overdue={personalAlarmOverdue} nearDue={personalAlarmNearDue} critical={personalAlarmCritical} chatMode={page === "chat"} onOpen={() => setPage("time")} />}
     {visibleNotificationAlert?.alarmId ? <div key={visibleNotificationAlert.id} className="notification-arrival alarm-notification-arrival" role="status"><span className="notification-arrival-icon"><AlarmClock size={25} /></span><span><strong>Alarm is due</strong><small>{visibleNotificationAlert.detail} · Complete the task to stop reminders.</small></span><button className="button button-primary alarm-arrival-complete" type="button" onClick={() => { setNotificationAlert(null); void doAction("complete_time_alarm", { alarmId: visibleNotificationAlert.alarmId }); }}>Task completed</button></div> : visibleNotificationAlert && <button type="button" key={visibleNotificationAlert.id} className="notification-arrival" role="status" onClick={() => { setPage("notifications"); setNotificationAlert(null); }}><span className="notification-arrival-icon"><Bell size={24} /></span><span><strong>New notification</strong><small>{visibleNotificationAlert.title} · {visibleNotificationAlert.detail}</small></span><span className="notification-arrival-action">View</span></button>}
     {modal && <Modal state={modal} data={data} user={user} context={context} onClose={() => setModal(null)} openModal={setModal} onSubmit={handleForm} run={doAction} onDeleteAsset={deleteEquipment} />}
     {notice && <div role="status" className={`toast ${notice.error ? "toast-error" : ""}`}><span>{notice.error ? <AlertTriangle size={17} /> : <CheckCircle2 size={17} />}</span>{notice.text}<button className="icon-button" onClick={() => setNotice(null)} aria-label="Dismiss"><X size={15} /></button></div>}
@@ -807,7 +765,7 @@ export function OperationsApp() {
 
 function actionSuccess(action: string) {
   const messages: Record<string, string> = {
-    create_event: "Event saved as a draft.", update_event: "Event updated.", publish_event: "Schedule published.", delete_event: "Event deleted.", set_event_response: "Your event response was saved.", set_event_program_phase: "Program phase updated.", complete_checklist_item: "Checklist updated.", create_checklist_item: "Checklist item added for the selected member.", update_checklist_item: "Checklist item updated.", delete_checklist_item: "Checklist item removed.", clear_completed_checklists: "Completed items were cleared from the checklist view. Reports are unchanged.", create_checklist_template: "Checklist template saved.", update_checklist_template: "Checklist template updated.", duplicate_checklist_template: "Checklist template duplicated.", delete_checklist_template: "Checklist template deleted.", quick_assign_checklist: "Checklist assigned to the selected member.", create_equipment_template: "Equipment template saved.", update_equipment_template: "Equipment template updated.", duplicate_equipment_template: "Equipment template duplicated.", delete_equipment_template: "Equipment template deleted.", quick_assign_equipment: "Equipment handoff recorded from the saved template.", profile_update: "Your profile was updated.", profile_change_password: "Your password was changed.", create_asset: "Equipment added to inventory.", update_asset: "Equipment record updated.", delete_asset: "Equipment deleted.", delete_equipment_history: "Equipment handoff history deleted.", issue_equipment: "Equipment handoff recorded.", return_equipment: "Equipment return recorded.", report_incident: "Incident report sent to the administrator.", resolve_incident: "Incident resolution recorded.", complete_own_incident: "Incident job marked complete.", update_incident: "Incident record updated.", delete_incident: "Incident deleted.", add_category: "Category added.", delete_category: "Category removed.", reorder_categories: "Category order updated.", create_sop: "SOP draft saved for review.", update_sop_audience: "SOP visibility updated.", publish_sop: "Reviewed procedure published.", mark_notification_read: "Notification marked read.", complete_time_alarm: "Alarm marked complete. Reminders have stopped.", hide_service_history: "That service entry was removed from the report view. Its record is preserved.", reset_member_service_history: "That person's service history was cleared from recognition reports. Original records are preserved.", team_invite: "Invitation sent with a secure password setup link.", team_update_member: "Team account updated.", team_reset_password: "Password setup link sent.", team_set_password: "Password updated. Share it privately; the member can change it after signing in.",
+    create_event: "Event saved as a draft.", update_event: "Event updated.", create_calendar_program: "Mini program added to the calendar.", update_calendar_program: "Mini program updated.", delete_calendar_program: "Mini program removed from the calendar.", publish_event: "Schedule published.", delete_event: "Event deleted.", set_event_response: "Your event response was saved.", set_event_program_phase: "Program phase updated.", complete_checklist_item: "Checklist updated.", create_checklist_item: "Checklist item added for the selected member.", update_checklist_item: "Checklist item updated.", delete_checklist_item: "Checklist item removed.", clear_completed_checklists: "Completed items were cleared from the checklist view. Reports are unchanged.", create_checklist_template: "Checklist template saved.", update_checklist_template: "Checklist template updated.", duplicate_checklist_template: "Checklist template duplicated.", delete_checklist_template: "Checklist template deleted.", quick_assign_checklist: "Checklist assigned to the selected member.", create_equipment_template: "Equipment template saved.", update_equipment_template: "Equipment template updated.", duplicate_equipment_template: "Equipment template duplicated.", delete_equipment_template: "Equipment template deleted.", quick_assign_equipment: "Equipment handoff recorded from the saved template.", profile_update: "Your profile was updated.", profile_change_password: "Your password was changed.", create_asset: "Equipment added to inventory.", update_asset: "Equipment record updated.", set_asset_image: "Equipment photo updated.", delete_asset: "Equipment deleted.", delete_equipment_history: "Equipment handoff history deleted.", issue_equipment: "Equipment handoff recorded.", return_equipment: "Equipment return recorded.", report_incident: "Incident report sent to the administrator.", resolve_incident: "Incident resolution recorded.", complete_own_incident: "Incident job marked complete.", update_incident: "Incident record updated.", delete_incident: "Incident deleted.", add_category: "Category added.", delete_category: "Category removed.", reorder_categories: "Category order updated.", create_sop: "SOP draft saved for review.", update_sop_content: "SOP revised as a new draft version.", set_sop_photos: "SOP reference photos updated.", delete_sop: "SOP deleted.", update_sop_audience: "SOP visibility updated.", publish_sop: "Reviewed procedure published.", mark_notification_read: "Notification marked read.", complete_time_alarm: "Alarm marked complete. Reminders have stopped.", hide_service_history: "That service entry was removed from the report view. Its record is preserved.", reset_member_service_history: "That person's service history was cleared from recognition reports. Original records are preserved.", team_invite: "Invitation sent with a secure password setup link.", team_update_member: "Team account updated.", team_reset_password: "Password setup link sent.", team_set_password: "Password updated. Any pending invitation was activated. Share the new password privately.", team_activate_invitation: "Invitation activated.",
   };
   return messages[action] ?? "Changes saved.";
 }
@@ -843,6 +801,12 @@ function SignInScreen({ settings, loading, error, onDemoAccount, onSupabase, dar
 
 function PageIntro({ title, detail, children }: { title: string; detail: string; children?: ReactNode }) { return <div className="section-intro"><div><h2>{title}</h2><p>{detail}</p></div>{children}</div>; }
 
+function ExpandableText({ text, lines = 3, className = "" }: { text: string; lines?: number; className?: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const canExpand = text.length > 180;
+  return <div className={`expandable-copy ${className}`}><p style={!expanded && canExpand ? { display: "-webkit-box", WebkitBoxOrient: "vertical", WebkitLineClamp: lines, overflow: "hidden" } : undefined}>{text}</p>{canExpand && <button type="button" className="text-button" onClick={() => setExpanded((value) => !value)}>{expanded ? "Show less" : "Show more"}</button>}</div>;
+}
+
 function TimePage({ data, user, run }: { data: AppData; user: Profile; run: (action: string, values?: Record<string, unknown>) => Promise<void> }) {
   const [clockMs, setClockMs] = useState(0);
   const [clockSynced, setClockSynced] = useState(false);
@@ -852,7 +816,7 @@ function TimePage({ data, user, run }: { data: AppData; user: Profile; run: (act
   const manager = hasManagerAccess(user.accessRoles, user.role);
   const administrator = hasAccessRole(user.accessRoles, user.role, "Administrator");
   const center = clockMs ? centerTimeParts(clockMs) : null;
-  const alarms = [...(data.timeAlarms ?? [])].sort((a, b) => Number(Boolean(a.cancelledAt || a.triggeredAt)) - Number(Boolean(b.cancelledAt || b.triggeredAt)) || a.fireAt.localeCompare(b.fireAt));
+  const alarms = [...(data.timeAlarms ?? [])].filter((alarm) => !alarm.completedAt).sort((a, b) => Number(Boolean(a.cancelledAt || a.triggeredAt)) - Number(Boolean(b.cancelledAt || b.triggeredAt)) || a.fireAt.localeCompare(b.fireAt));
   const activePeople = data.profiles.filter((profile) => profile.active !== false).sort((a, b) => a.fullName.localeCompare(b.fullName));
 
   useEffect(() => {
@@ -881,10 +845,8 @@ function TimePage({ data, user, run }: { data: AppData; user: Profile; run: (act
   }, []);
 
   useEffect(() => {
-    const frame = window.requestAnimationFrame(() => {
-      setPhoneAlertPermission("Notification" in window ? window.Notification.permission : "unsupported");
-    });
-    return () => window.cancelAnimationFrame(frame);
+    const timer = window.setTimeout(() => setPhoneAlertPermission("Notification" in window ? window.Notification.permission : "unsupported"), 0);
+    return () => window.clearTimeout(timer);
   }, []);
 
   const enablePhoneAlerts = async () => {
@@ -928,7 +890,7 @@ function TimePage({ data, user, run }: { data: AppData; user: Profile; run: (act
       </section>
 
       <section className="panel time-alarm-panel">
-        <div className="panel-heading"><div><span className="eyebrow">ALARM LIST</span><h3>{manager ? "Team alarms" : "My alarms"}</h3></div><span className="time-alarm-count">{alarms.filter((alarm) => !alarm.cancelledAt && !alarm.triggeredAt).length} active</span></div>
+        <div className="panel-heading"><div><span className="eyebrow">ALARM LIST</span><h3>{manager ? "Team alarms" : "My alarms"}</h3></div><div className="time-alarm-panel-actions"><span className="time-alarm-count">{alarms.filter((alarm) => !alarm.cancelledAt && !alarm.triggeredAt).length} active</span>{administrator && alarms.some((alarm) => !alarm.cancelledAt && !alarm.completedAt) && <button type="button" className="button button-small button-quiet" onClick={() => { if (window.confirm("Clear every active team alarm? This cancels reminders for everyone.")) void run("clear_team_alarms"); }}>Clear team alarms</button>}</div></div>
         {alarms.length ? <div className="time-alarm-list">{alarms.map((alarm) => {
           const recipient = data.profiles.find((profile) => profile.id === alarm.userId);
           const status = alarm.completedAt ? "Task completed" : alarm.cancelledAt ? "Cancelled" : alarm.triggeredAt ? "Due · needs completion" : "Scheduled";
@@ -948,36 +910,84 @@ function TimePage({ data, user, run }: { data: AppData; user: Profile; run: (act
   </>;
 }
 
-type ChatMember = Pick<Profile, "id" | "fullName" | "avatarUrl" | "role" | "jobTitle">;
-function chatFileUrl(path: string) { return `/api/chat/media?path=${encodeURIComponent(path)}`; }
-function isChatImageAttachment(name: string, path: string, type: string) {
+function AlarmCountdownWidget({ alarm, remainingMs, nowMs, overdue, nearDue, critical, chatMode, onOpen }: { alarm: AppData["timeAlarms"][number]; remainingMs: number; nowMs: number; overdue: boolean; nearDue: boolean; critical: boolean; chatMode: boolean; onOpen: () => void }) {
+  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+  const drag = useRef<{ pointerId: number; startX: number; startY: number; left: number; top: number } | null>(null);
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        const stored = window.localStorage.getItem("iac-alarm-widget-position");
+        if (stored) {
+          const parsed = JSON.parse(stored) as { left?: unknown; top?: unknown };
+          if (typeof parsed.left === "number" && typeof parsed.top === "number") setPosition({ left: parsed.left, top: parsed.top });
+        }
+      } catch { /* The timer stays at its default corner if device storage is unavailable. */ }
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, []);
+  useEffect(() => {
+    if (!position) return;
+    try { window.localStorage.setItem("iac-alarm-widget-position", JSON.stringify(position)); }
+    catch { /* Moving the widget still works for this visit if device storage is unavailable. */ }
+  }, [position]);
+  const beginDrag = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    const shell = event.currentTarget.closest<HTMLElement>(".alarm-countdown-widget");
+    if (!shell) return;
+    const bounds = shell.getBoundingClientRect();
+    drag.current = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, left: bounds.left, top: bounds.top };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  };
+  const moveDrag = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    const start = drag.current;
+    if (!start || start.pointerId !== event.pointerId) return;
+    const shell = event.currentTarget.closest<HTMLElement>(".alarm-countdown-widget");
+    if (!shell) return;
+    const bounds = shell.getBoundingClientRect();
+    setPosition({ left: Math.max(8, Math.min(window.innerWidth - bounds.width - 8, start.left + event.clientX - start.startX)), top: Math.max(8, Math.min(window.innerHeight - bounds.height - 8, start.top + event.clientY - start.startY)) });
+  };
+  const endDrag = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (drag.current?.pointerId === event.pointerId) drag.current = null;
+  };
+  const defaultPosition: CSSProperties = position ? { left: position.left, top: position.top, right: "auto", bottom: "auto" } : { right: 18, bottom: chatMode ? 108 : 18 };
+  return <div className={`alarm-countdown-widget ${overdue ? "is-overdue" : ""} ${nearDue ? "is-near-due" : ""} ${critical ? "is-critical" : ""}`} style={{ ...defaultPosition, "--alarm-hue": alarmCountdownHue(remainingMs) } as CSSProperties}>
+    <button type="button" className="alarm-countdown-open" onClick={onOpen} aria-label={`${overdue ? "Overdue alarm" : "Alarm countdown"}: ${alarm.description}`}>
+      <span className="alarm-countdown-widget-icon"><AlarmClock size={19} /></span>
+      <span className="alarm-countdown-widget-copy"><small>{overdue ? "ALARM OVERDUE" : "TIME REMAINING"}</small><strong>{alarm.description}</strong><em style={{ "--alarm-hue": alarmCountdownHue(remainingMs) } as CSSProperties}>{overdue ? "Task needs completion" : formatAlarmCountdown(alarm.fireAt, nowMs)}</em></span>
+      <ArrowRight size={16} />
+    </button>
+    <button type="button" className="alarm-countdown-drag" aria-label="Move alarm countdown" title="Drag to move alarm" onPointerDown={beginDrag} onPointerMove={moveDrag} onPointerUp={endDrag} onPointerCancel={endDrag}><Move size={14} /></button>
+  </div>;
+}
+
+type ChatMember = Pick<Profile, "id" | "fullName" | "avatarUrl" | "role" | "jobTitle"> & { unreadCount?: number };
+function pushKeyBytes(value: string) {
+  const base64 = value.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(value.length / 4) * 4, "=");
+  const binary = window.atob(base64);
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+}
+
+function isChatImageAttachment(attachment: ChatAttachment) {
   const imageFileName = /\.(?:jpe?g|png|webp|gif)$/i;
-  return type.startsWith("image/") || imageFileName.test(name) || imageFileName.test(path);
+  const source = attachment.url ?? attachment.path;
+  return attachment.mimeType.toLowerCase().startsWith("image/") || imageFileName.test(attachment.name) || imageFileName.test(source);
 }
-function ChatAttachmentPreview({ attachment, onOpenImage }: { attachment: ChatAttachment; onOpenImage: (src: string, name: string) => void }) {
-  if (!attachment || typeof attachment !== "object") return null;
-  const type = typeof attachment.type === "string" ? attachment.type.toLowerCase() : "";
-  const name = typeof attachment.name === "string" && attachment.name.trim() ? attachment.name : "Attached file";
-  const size = typeof attachment.size === "number" && Number.isFinite(attachment.size) && attachment.size > 0 ? attachment.size : 0;
-  const dataUrl = typeof attachment.dataUrl === "string" ? attachment.dataUrl : "";
-  const path = typeof attachment.path === "string" ? attachment.path : "";
-  const source = dataUrl || (path ? chatFileUrl(path) : "");
-  if (!source) return null;
-  if (isChatImageAttachment(name, path, type)) return <button type="button" className="chat-attachment-image-button" aria-label={`View ${name} larger`} onClick={() => onOpenImage(source, name)}><NextImage unoptimized src={source} alt={name} width={280} height={220} className="chat-attachment-image" /></button>;
-  if (type.startsWith("video/")) return <video className="chat-attachment-video" controls preload="metadata" src={source}>{name}</video>;
-  if (type.startsWith("audio/")) return <audio className="chat-attachment-audio" controls preload="metadata" src={source}>{name}</audio>;
-  return <a className="chat-attachment-file" href={source} target="_blank" rel="noreferrer"><FileText size={17} /><span><strong>{name}</strong><small>{size ? formatFileSize(size) : "File attachment"}</small></span><ArrowDownToLine size={14} /></a>;
-}
+
 function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mode"] }) {
   const [conversationType, setConversationType] = useState<"all" | "direct">("all");
   const [recipientId, setRecipientId] = useState("");
   const [members, setMembers] = useState<ChatMember[]>([]);
+  const [groupUnread, setGroupUnread] = useState(0);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState("");
   const [imagePreview, setImagePreview] = useState<{ src: string; name: string } | null>(null);
-  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
-  const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
-  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null);
+  const [mentionIds, setMentionIds] = useState<string[]>([]);
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const mentionCursor = useRef(0);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const chatFileInput = useRef<HTMLInputElement>(null);
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
@@ -988,10 +998,23 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
   const shouldScrollToBottom = useRef(true);
   const isAtBottom = useRef(true);
   const knownMessageIds = useRef<Set<string> | null>(null);
+  const knownReadCounts = useRef(new Map<string, number>());
   const [freshMessageIds, setFreshMessageIds] = useState<Set<string>>(() => new Set());
   const freshMessageTimer = useRef<number | null>(null);
+  const [openMessageMenu, setOpenMessageMenu] = useState("");
+  const [receiptMessageId, setReceiptMessageId] = useState("");
+  const [editingMessageId, setEditingMessageId] = useState("");
+  const [editDraft, setEditDraft] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [pushPublicKey, setPushPublicKey] = useState("");
+  const [pushEnabled, setPushEnabled] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushHint, setPushHint] = useState("");
   const recipient = members.find((member) => member.id === recipientId);
-  const replyAuthor = replyTo ? replyTo.senderId === user.id ? "You" : members.find((member) => member.id === replyTo.senderId)?.fullName ?? "Team member" : "";
+  const hasConversation = conversationType !== "direct" || Boolean(recipientId);
+  const visibleMessages = hasConversation ? messages : [];
+  const mentionableMembers = conversationType === "direct" ? members.filter((member) => member.id === recipientId) : members;
+  const mentionSuggestions = mentionQuery === null ? [] : mentionableMembers.filter((member) => member.fullName.toLocaleLowerCase().includes(mentionQuery.toLocaleLowerCase())).slice(0, 6);
 
   const openImagePreview = (src: string, name: string) => {
     imagePreviewReturnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -1020,12 +1043,55 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
     };
   }, [imagePreview]);
 
+  const chooseConversation = (type: "all" | "direct", nextRecipientId = "") => {
+    setFreshMessageIds(new Set());
+    setMessages([]);
+    setError("");
+    setLoading(type === "all" || Boolean(nextRecipientId));
+    setOpenMessageMenu("");
+    setReceiptMessageId("");
+    setEditingMessageId("");
+    shouldScrollToBottom.current = true;
+    knownMessageIds.current = null;
+    knownReadCounts.current.clear();
+    setRecipientId(nextRecipientId);
+    setConversationType(type);
+  };
+
   useEffect(() => {
-    if (conversationType === "direct" && !recipientId) return;
+    let active = true;
+    const loadPushStatus = async () => {
+      try {
+        let endpoint = "";
+        const browserCanPush = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+        if (browserCanPush) {
+          const registration = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+          endpoint = (await registration.pushManager.getSubscription())?.endpoint ?? "";
+        }
+        const statusUrl = new URL("/api/chat?push=1", window.location.origin);
+        if (endpoint) statusUrl.searchParams.set("endpoint", endpoint);
+        const response = await fetch(statusUrl, { cache: "no-store" });
+        const body = await response.json() as { publicKey?: string; enabled?: boolean };
+        if (!active) return;
+        setPushPublicKey(body.publicKey ?? "");
+        if (!browserCanPush || Notification.permission === "denied") { setPushEnabled(false); return; }
+        setPushEnabled(Boolean(body.enabled && Notification.permission === "granted"));
+      } catch { if (active) setPushHint("Device notification settings could not be checked."); }
+    };
+    void loadPushStatus();
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (conversationType === "direct" && !recipientId) {
+      shouldScrollToBottom.current = true;
+      return;
+    }
     let active = true;
     let firstLoad = true;
     let refreshing = false;
     knownMessageIds.current = null;
+    knownReadCounts.current.clear();
     shouldScrollToBottom.current = true;
     const refresh = async () => {
       if (refreshing) return;
@@ -1035,13 +1101,14 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
       if (conversationType === "direct") params.set("recipientId", recipientId);
       try {
         const response = await fetch(`/api/chat?${params.toString()}`, { cache: "no-store" });
-        const body = await response.json() as { members?: ChatMember[]; messages?: ChatMessage[]; error?: string };
+        const body = await response.json() as { members?: ChatMember[]; messages?: ChatMessage[]; groupUnread?: number; error?: string };
         if (!response.ok) throw new Error(body.error || "Chat could not be loaded.");
         if (!active) return;
         const nextMessages = body.messages ?? [];
         const previousIds = knownMessageIds.current;
         const hasNewMessages = previousIds !== null && nextMessages.some((message) => !previousIds.has(message.id));
-        const messagesChanged = previousIds === null || nextMessages.length !== previousIds.size || hasNewMessages;
+        const receiptChanged = nextMessages.some((message) => knownReadCounts.current.has(message.id) && knownReadCounts.current.get(message.id) !== (message.readBy?.length ?? 0));
+        const messagesChanged = previousIds === null || nextMessages.length !== previousIds.size || hasNewMessages || receiptChanged;
         if (previousIds) {
           const arrivals = nextMessages.filter((message) => !previousIds.has(message.id)).map((message) => message.id);
           if (arrivals.length) {
@@ -1051,7 +1118,9 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
           }
         }
         knownMessageIds.current = new Set(nextMessages.map((message) => message.id));
+        knownReadCounts.current = new Map(nextMessages.map((message) => [message.id, message.readBy?.length ?? 0]));
         setMembers(body.members ?? []);
+        setGroupUnread(body.groupUnread ?? 0);
         if (messagesChanged) {
           const shouldFollow = previousIds === null || isAtBottom.current;
           if (shouldFollow) shouldScrollToBottom.current = true;
@@ -1083,15 +1152,50 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
     isAtBottom.current = container.scrollHeight - container.clientHeight - container.scrollTop < 72;
   };
 
+  const updateDraft = (value: string, cursor: number) => {
+    setDraft(value);
+    mentionCursor.current = cursor;
+    const before = value.slice(0, cursor);
+    const atIndex = before.lastIndexOf("@");
+    const tail = atIndex >= 0 ? before.slice(atIndex + 1) : "";
+    setMentionQuery(atIndex >= 0 && /^[\p{L}\p{N} .'’-]{0,60}$/u.test(tail) && !tail.endsWith(" ") ? tail.trim() : null);
+    setMentionIds((current) => current.filter((id) => {
+      const member = members.find((item) => item.id === id);
+      return member ? value.includes(`@${member.fullName}`) : false;
+    }));
+  };
+
+  const insertMention = (member: ChatMember) => {
+    const cursor = mentionCursor.current;
+    const before = draft.slice(0, cursor);
+    const atIndex = before.lastIndexOf("@");
+    if (atIndex < 0) return;
+    const next = `${before.slice(0, atIndex)}@${member.fullName} ${draft.slice(cursor)}`;
+    const nextCursor = atIndex + member.fullName.length + 2;
+    setDraft(next);
+    setMentionIds((current) => current.includes(member.id) ? current : [...current, member.id]);
+    setMentionQuery(null);
+    mentionCursor.current = nextCursor;
+    requestAnimationFrame(() => { composerRef.current?.focus(); composerRef.current?.setSelectionRange(nextCursor, nextCursor); });
+  };
+
   const sendMessage = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const body = draft.trim();
-    if ((!body && !pendingAttachments.length) || sendingRef.current || uploadingFiles || (conversationType === "direct" && !recipientId)) return;
+    if ((!body && selectedFiles.length === 0) || sendingRef.current || (conversationType === "direct" && !recipientId)) return;
     sendingRef.current = true;
     setSending(true);
     setError("");
     try {
-      const response = await fetch("/api/chat", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversationType, recipientId: conversationType === "direct" ? recipientId : undefined, body, replyToId: replyTo?.id, attachments: pendingAttachments }) });
+      const attachments: ChatAttachment[] = await Promise.all(selectedFiles.map(async (file) => {
+        const normalizedFile = await normalizeBrowserImage(file);
+        const upload = new FormData(); upload.append("kind", "chat"); upload.append("file", normalizedFile);
+        const response = await fetch("/api/media", { method: "POST", body: upload });
+        const result = await response.json() as ChatAttachment & { error?: string };
+        if (!response.ok) throw new Error(result.error || `Could not upload ${file.name}.`);
+        return result;
+      }));
+      const response = await fetch("/api/chat", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversationType, recipientId: conversationType === "direct" ? recipientId : undefined, body, mentionIds, replyToId: replyingTo?.id, attachments: attachments.map(({ path, name, mimeType, size }) => ({ path, name, mimeType, size })) }) });
       const result = await response.json() as { message?: ChatMessage; error?: string };
       if (!response.ok || !result.message) throw new Error(result.error || "Message could not be sent.");
       knownMessageIds.current?.add(result.message.id);
@@ -1102,68 +1206,103 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
       isAtBottom.current = true;
       setMessages((current) => current.some((message) => message.id === result.message!.id) ? current : [...current, result.message!]);
       setDraft("");
-      setPendingAttachments([]);
-      setReplyTo(null);
+      setReplyingTo(null);
+      setMentionIds([]);
+      setMentionQuery(null);
+      setSelectedFiles([]);
+      if (chatFileInput.current) chatFileInput.current.value = "";
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Message could not be sent."); }
     finally { sendingRef.current = false; setSending(false); }
   };
 
-  const attachFiles = async (event: ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(event.currentTarget.files ?? []);
-    event.currentTarget.value = "";
-    if (!files.length) return;
-    setUploadingFiles(true); setError("");
+  const saveEdit = async (message: ChatMessage) => {
+    const body = editDraft.trim();
+    if (!body || savingEdit) return;
+    setSavingEdit(true);
+    setError("");
     try {
-      const next: ChatAttachment[] = [];
-      for (const original of files) {
-        const file = await prepareChatFile(original);
-        if (mode === "demo") {
-          if (file.size > 2_000_000) throw new Error("Local demo attachments must be 2 MB or smaller. Use the connected app for larger files.");
-          next.push({ dataUrl: await fileAsDataUrl(file), name: file.name, type: file.type, size: file.size });
-        } else {
-          const form = new FormData(); form.append("file", file);
-          const response = await fetch("/api/chat/media", { method: "POST", body: form, cache: "no-store" });
-          const result = await response.json() as { attachment?: ChatAttachment; error?: string };
-          if (!response.ok || !result.attachment) throw new Error(result.error ?? `Could not upload ${file.name}.`);
-          next.push(result.attachment);
-        }
+      const response = await fetch("/api/chat", { method: "PATCH", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ messageId: message.id, body, mentionIds: (message.mentions ?? []).filter((id) => { const member = members.find((item) => item.id === id); return member && body.includes(`@${member.fullName}`); }) }) });
+      const result = await response.json() as { message?: ChatMessage; error?: string };
+      if (!response.ok || !result.message) throw new Error(result.error || "Message could not be updated.");
+      setMessages((current) => current.map((item) => item.id === message.id ? { ...item, ...result.message, attachments: item.attachments } : item));
+      setEditingMessageId("");
+      setOpenMessageMenu("");
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "Message could not be updated."); }
+    finally { setSavingEdit(false); }
+  };
+
+  const enablePush = async () => {
+    if (!pushPublicKey) { setPushHint("Device notifications are not configured yet."); return; }
+    if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) { setPushHint("This browser does not support device notifications. On iPhone or iPad, add the app to your Home Screen first."); return; }
+    setPushBusy(true);
+    setPushHint("");
+    try {
+      const permission = Notification.permission === "granted" ? "granted" : await Notification.requestPermission();
+      if (permission !== "granted") throw new Error("Allow notifications in your browser or device settings to receive chat mentions.");
+      const registration = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+      let subscription = await registration.pushManager.getSubscription();
+      if (!subscription) subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: pushKeyBytes(pushPublicKey) });
+      const data = subscription.toJSON();
+      if (!data.endpoint || !data.keys?.p256dh || !data.keys.auth) throw new Error("The browser could not finish setting up device notifications.");
+      const response = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "subscribe", endpoint: data.endpoint, p256dh: data.keys.p256dh, auth: data.keys.auth }) });
+      const result = await response.json() as { error?: string };
+      if (!response.ok) throw new Error(result.error || "Device notifications could not be enabled.");
+      setPushEnabled(true);
+      setPushHint("Notifications are on for this device.");
+    } catch (cause) {
+      const detail = cause instanceof Error ? cause.message : "Device notifications could not be enabled.";
+      setPushHint(/subscribe|push manager|userVisibleOnly/i.test(detail) ? "On iPhone or iPad, add this site to your Home Screen, open it there, then enable notifications." : detail);
+    } finally { setPushBusy(false); }
+  };
+
+  const disablePush = async () => {
+    setPushBusy(true);
+    setPushHint("");
+    try {
+      const registration = await navigator.serviceWorker.ready;
+      const subscription = await registration.pushManager.getSubscription();
+      if (subscription) {
+        await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "unsubscribe", endpoint: subscription.endpoint }) });
+        await subscription.unsubscribe();
       }
-      setPendingAttachments((current) => [...current, ...next]);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : "Files could not be attached."); }
-    finally { setUploadingFiles(false); }
+      setPushEnabled(false);
+      setPushHint("Notifications are off for this device.");
+    } catch { setPushHint("Notifications could not be turned off. Try again from this device."); }
+    finally { setPushBusy(false); }
   };
 
   return <>
-    <section className="panel crew-chat-panel">
-      <div className="crew-chat-toolbar">
-        <button type="button" className={`crew-chat-room-button ${conversationType === "all" ? "is-active" : ""}`} onClick={() => { setMessages([]); setFreshMessageIds(new Set()); setLoading(true); setConversationType("all"); setRecipientId(""); setReplyTo(null); }}><Users size={16} /><span><strong>All chat</strong><small>Everyone on the crew</small></span></button>
-        <label className="form-field crew-chat-recipient"><span>Choose someone to talk to</span><select value={recipientId} onChange={(event) => { const selectedId = event.currentTarget.value; setMessages([]); setFreshMessageIds(new Set()); setLoading(true); setRecipientId(selectedId); setConversationType(selectedId ? "direct" : "all"); setReplyTo(null); }}><option value="">Select a team member…</option>{members.map((member) => <option key={member.id} value={member.id}>{member.fullName} · {member.jobTitle || member.role}</option>)}</select></label>
+  <section className="panel crew-chat-panel">
+    <div className="crew-chat-toolbar">
+      <div className="crew-chat-member-tabs" role="tablist" aria-label="Chat conversations">
+        <button type="button" role="tab" aria-selected={conversationType === "all"} className={`crew-chat-room-button ${conversationType === "all" ? "is-active" : ""}`} onClick={() => chooseConversation("all")}><Users size={16} /><span><strong>All chat</strong></span>{groupUnread > 0 && <b className="chat-unread-badge" aria-label={`${groupUnread} unread messages`}>{groupUnread > 99 ? "99+" : groupUnread}</b>}</button>
+        {members.map((member) => <button key={member.id} type="button" role="tab" aria-selected={conversationType === "direct" && recipientId === member.id} className={`crew-chat-person-button ${conversationType === "direct" && recipientId === member.id ? "is-active" : ""}`} onClick={() => chooseConversation("direct", member.id)}><ProfileAvatar name={member.fullName} src={member.avatarUrl} className="chat-person-avatar" /><span>{member.fullName}</span>{Boolean(member.unreadCount) && <b className="chat-unread-badge" aria-label={`${member.unreadCount} unread messages`}>{member.unreadCount! > 99 ? "99+" : member.unreadCount}</b>}</button>)}
       </div>
-      <div className="crew-chat-heading"><div>{conversationType === "all" ? <><span className="eyebrow">TEAM ROOM</span><h3>All chat</h3></> : <><ProfileAvatar name={recipient?.fullName ?? "Team member"} src={recipient?.avatarUrl} className="chat-heading-avatar" /><span><h3>{recipient?.fullName ?? "Direct chat"}</h3><small>{recipient?.jobTitle || recipient?.role || "Team member"}</small></span></>}</div><span className="chat-live-indicator"><i />Updates automatically</span></div>
-      <div ref={messagesRef} onScroll={updateScrollPosition} className="crew-chat-messages" aria-live="polite" aria-label={conversationType === "all" ? "All crew messages" : `Messages with ${recipient?.fullName ?? "team member"}`}>
-        {conversationType === "direct" && !recipientId ? <div className="crew-chat-empty">Choose a team member to start a direct chat.</div> : loading ? <div className="crew-chat-empty">Loading messages…</div> : messages.length ? messages.map((message) => {
-          const isOwn = message.senderId === user.id;
-          const author = isOwn ? user : members.find((member) => member.id === message.senderId);
-          const receiptAudience = conversationType === "direct" ? members.filter((member) => member.id === recipientId) : members;
-          const readIds = new Set((message.receipts ?? []).map((receipt) => receipt.userId));
-          const seenMembers = receiptAudience.filter((member) => readIds.has(member.id));
-          const unseenMembers = receiptAudience.filter((member) => !readIds.has(member.id));
-          return <article key={message.id} className={`chat-message-row ${isOwn ? "is-own" : ""} ${freshMessageIds.has(message.id) ? "is-new-arrival" : ""}`}>
-            <ProfileAvatar name={author?.fullName ?? "Team member"} src={author?.avatarUrl} className="chat-avatar" />
-             <div className="chat-message-content"><div className="chat-message-meta"><strong>{isOwn ? "You" : author?.fullName ?? "Team member"}</strong><time dateTime={message.createdAt}>{formatStamp(message.createdAt)}</time></div>
-               {message.reply && <div className="chat-reply-quote"><strong>{message.reply.senderId === user.id ? "You" : members.find((member) => member.id === message.reply?.senderId)?.fullName ?? "Team member"}</strong><span>{message.reply.body || "Attachment"}</span></div>}
-               {message.body && <p>{message.body}</p>}
-               {message.attachments?.length ? <div className="chat-attachment-list">{message.attachments.map((attachment, index) => <ChatAttachmentPreview attachment={attachment} onOpenImage={openImagePreview} key={`${message.id}-file-${index}`} />)}</div> : null}
-               <div className="chat-message-footer"><button type="button" className="chat-reply-button" onClick={() => setReplyTo(message)}><Reply size={13} />Reply</button>{isOwn && <details className="chat-reader-details"><summary className="chat-readers" aria-label={`${seenMembers.length} seen, ${unseenMembers.length} not seen`}>{seenMembers.slice(0, 8).map((reader) => <ProfileAvatar key={reader.id} name={reader.fullName} src={reader.avatarUrl} className="chat-reader-avatar" />)}<small>{seenMembers.length ? `${seenMembers.length} seen` : "Sent"}</small></summary><div className="chat-reader-popover"><div><strong>Seen</strong><span>{seenMembers.map((reader) => reader.fullName).join(", ") || "No one yet"}</span></div><div><strong>Not seen</strong><span>{unseenMembers.map((reader) => reader.fullName).join(", ") || "Everyone has seen it"}</span></div></div></details>}</div>
-             </div>
-          </article>;
-        }) : <div className="crew-chat-empty"><MessageCircle size={22} /><strong>{conversationType === "all" ? "Start the crew conversation" : "No messages yet"}<small>Send a message to get the conversation started.</small></strong></div>}
-      </div>
-      {error && <p className="crew-chat-error" role="alert">{error}</p>}
-      {replyTo && <div className="chat-reply-composer"><span><strong>Replying to {replyAuthor}</strong><small>{replyTo.body || "Attachment"}</small></span><button type="button" className="icon-button" onClick={() => setReplyTo(null)} aria-label="Cancel reply"><X size={15} /></button></div>}
-      {pendingAttachments.length > 0 && <div className="chat-pending-files">{pendingAttachments.map((attachment, index) => <div className="chat-pending-file" key={`${attachment.name}-${index}`}><span>{attachment.name} · {formatFileSize(attachment.size)}</span><button type="button" className="icon-button" aria-label={`Remove ${attachment.name}`} onClick={() => setPendingAttachments((current) => current.filter((_, itemIndex) => itemIndex !== index))}><X size={14} /></button></div>)}</div>}
-      <form className="crew-chat-composer" onSubmit={sendMessage}><label className="chat-attach-button" title="Attach photos, videos, audio, or files"><Paperclip size={18} /><input aria-label="Attach photos, videos, audio, or files" type="file" multiple accept="image/*,video/mp4,video/webm,video/quicktime,audio/mpeg,audio/mp4,.m4a,.mp3,.pdf,.heic,.heif" onChange={attachFiles} /></label><textarea aria-label="Write a message" maxLength={2000} placeholder={conversationType === "direct" && !recipientId ? "Choose a team member first" : "Write a message…"} value={draft} onChange={(event) => setDraft(event.currentTarget.value)} disabled={conversationType === "direct" && !recipientId} /><button className="button button-primary" type="submit" disabled={sending || uploadingFiles || (!draft.trim() && !pendingAttachments.length) || (conversationType === "direct" && !recipientId)}><Send size={15} />{uploadingFiles ? "Uploading…" : sending ? "Sending…" : "Send"}</button></form>
-    </section>
+      <button type="button" className={`button ${pushEnabled ? "button-quiet" : "button-primary"} chat-push-button`} onClick={pushEnabled ? disablePush : enablePush} disabled={pushBusy || !pushPublicKey} title={!pushPublicKey ? "Device notifications are not configured" : pushEnabled ? "Turn off notifications on this device" : "Enable notifications on this device"} aria-label={pushEnabled ? "Turn off notifications on this device" : "Enable notifications on this device"}>{pushEnabled ? <Bell size={16} /> : <BellRing size={16} />}{pushBusy ? "Working…" : pushEnabled ? "Notifications on" : "Enable notifications"}</button>
+    </div>
+    {pushHint && <p className="chat-push-hint" role="status">{pushHint}</p>}
+    <div className="crew-chat-heading"><div>{conversationType === "all" ? <><span className="eyebrow">TEAM ROOM</span><h3>All chat</h3></> : <><ProfileAvatar name={recipient?.fullName ?? "Team member"} src={recipient?.avatarUrl} className="chat-heading-avatar" /><span><h3>{recipient?.fullName ?? "Direct chat"}</h3><small>{recipient?.jobTitle || recipient?.role || "Team member"}</small></span></>}</div><span className="chat-live-indicator"><i />Updates automatically</span></div>
+    <div ref={messagesRef} onScroll={updateScrollPosition} className="crew-chat-messages" aria-live="polite" aria-label={conversationType === "all" ? "All crew messages" : `Messages with ${recipient?.fullName ?? "team member"}`}>
+      {!hasConversation ? <div className="crew-chat-empty"><MessageCircle size={22} /><strong>Choose a team member<small>Select someone to start a direct conversation.</small></strong></div> : loading ? <div className="crew-chat-empty">Loading messages…</div> : visibleMessages.length ? visibleMessages.map((message) => {
+        const isOwn = message.senderId === user.id;
+        const author = isOwn ? user : members.find((member) => member.id === message.senderId);
+        const receiptTargets = message.conversationType === "direct" ? members.filter((member) => member.id === message.recipientId) : members;
+        const readIds = new Set((message.readBy ?? []).map((receipt) => receipt.userId));
+        return <article key={message.id} className={`chat-message-row ${isOwn ? "is-own" : ""} ${freshMessageIds.has(message.id) ? "is-new-arrival" : ""}`}>
+          <ProfileAvatar name={author?.fullName ?? "Team member"} src={author?.avatarUrl} className="chat-avatar" />
+          <div className="chat-message-content"><div className="chat-message-meta"><strong>{isOwn ? "You" : author?.fullName ?? "Team member"}</strong><time dateTime={message.createdAt}>{formatStamp(message.createdAt)}</time>{message.editedAt && <small className="chat-edited-label">Edited</small>}</div>
+            {message.replyTo && <div className="chat-reply-preview"><strong>{message.replyTo.senderName}</strong><span>{message.replyTo.body || "Photo or attachment"}</span></div>}
+            {editingMessageId === message.id ? <div className="chat-edit-box"><textarea aria-label="Edit message" maxLength={2000} value={editDraft} onChange={(event) => setEditDraft(event.currentTarget.value)} /><div><button type="button" className="button button-quiet" onClick={() => setEditingMessageId("")}>Cancel</button><button type="button" className="button button-primary" disabled={savingEdit || !editDraft.trim()} onClick={() => void saveEdit(message)}><Check size={14} />{savingEdit ? "Saving…" : "Save edit"}</button></div></div> : message.body && <p>{message.body}</p>}
+            {Boolean(message.attachments?.length) && <div className="chat-attachments">{message.attachments?.map((attachment, index) => { const url = attachment.url ?? (mode === "supabase" ? `/api/chat/media?path=${encodeURIComponent(attachment.path)}` : attachment.path); return <div className="chat-attachment" key={`${message.id}-attachment-${index}`}>{isChatImageAttachment(attachment) ? <button type="button" className="chat-attachment-image-button" aria-label={`View ${attachment.name} larger`} onClick={() => openImagePreview(url, attachment.name)}><NextImage unoptimized src={url} alt={attachment.name} width={240} height={180} className="chat-attachment-image" /></button> : attachment.mimeType.startsWith("video/") ? <video controls preload="metadata" src={url} /> : attachment.mimeType.startsWith("audio/") ? <audio controls preload="metadata" src={url} /> : <a className="chat-file-link" href={url} target="_blank" rel="noreferrer"><FileText size={17} />{attachment.name}</a>}</div>; })}</div>}
+            <div className="chat-message-actions"><button type="button" className="chat-reply-button" onClick={() => { setReplyingTo(message); requestAnimationFrame(() => composerRef.current?.focus()); }}><Reply size={13} />Reply</button>{isOwn && <div className="chat-own-message-tools"><button type="button" className="chat-message-menu-trigger" aria-label="Message options" aria-expanded={openMessageMenu === message.id} onClick={() => { setOpenMessageMenu((current) => current === message.id ? "" : message.id); setReceiptMessageId(""); }}><MoreHorizontal size={18} /></button>{openMessageMenu === message.id && <div className="chat-message-menu"><button type="button" onClick={() => { setEditDraft(message.body); setEditingMessageId(message.id); setOpenMessageMenu(""); }}> <Pencil size={14} />Edit message</button><button type="button" onClick={() => { setReceiptMessageId((current) => current === message.id ? "" : message.id); }}><CheckCheck size={14} />Read receipts</button></div>}</div>}</div>
+            {isOwn && receiptMessageId === message.id && <div className="chat-read-receipts"><strong>Read by {readIds.size} of {receiptTargets.length}</strong>{receiptTargets.length ? receiptTargets.map((member) => <div key={member.id} className="chat-receipt-person"><ProfileAvatar name={member.fullName} src={member.avatarUrl} className="chat-receipt-avatar" /><span>{member.fullName}</span><small className={readIds.has(member.id) ? "is-read" : ""}>{readIds.has(member.id) ? "Seen" : "Not seen"}</small></div>) : <small>No one else is in this conversation.</small>}</div>}
+          </div>
+        </article>;
+      }) : <div className="crew-chat-empty"><MessageCircle size={22} /><strong>{conversationType === "all" ? "Start the crew conversation" : "No messages yet"}<small>Send a message to get the conversation started.</small></strong></div>}
+    </div>
+    {error && <p className="crew-chat-error" role="alert">{error}</p>}
+    <form className="crew-chat-composer" onSubmit={sendMessage}>{replyingTo && <div className="chat-composer-reply"><span><small>REPLYING TO {replyingTo.senderId === user.id ? "YOUR MESSAGE" : members.find((member) => member.id === replyingTo.senderId)?.fullName ?? "TEAM MEMBER"}</small><strong>{replyingTo.body || "Photo or attachment"}</strong></span><button type="button" className="icon-button" onClick={() => setReplyingTo(null)} aria-label="Cancel reply"><X size={15} /></button></div>}<div className="chat-composer-input chat-composer-with-mentions"><textarea ref={composerRef} aria-label="Write a message" maxLength={2000} placeholder={conversationType === "direct" && !recipientId ? "Choose a team member first" : "Write a message… Type @ to mention someone"} value={draft} onChange={(event) => updateDraft(event.currentTarget.value, event.currentTarget.selectionStart)} onClick={(event) => { mentionCursor.current = event.currentTarget.selectionStart; }} onKeyUp={(event) => { mentionCursor.current = event.currentTarget.selectionStart; }} disabled={conversationType === "direct" && !recipientId} />{mentionSuggestions.length > 0 && <div className="chat-mention-suggestions" role="listbox" aria-label="People to mention">{mentionSuggestions.map((member) => <button key={member.id} type="button" role="option" aria-selected={mentionIds.includes(member.id)} onMouseDown={(event) => event.preventDefault()} onClick={() => insertMention(member)}><ProfileAvatar name={member.fullName} src={member.avatarUrl} className="chat-suggestion-avatar" /><span><strong>{member.fullName}</strong><small>{member.jobTitle || member.role}</small></span></button>)}</div>}{selectedFiles.length > 0 && <div className="chat-file-selection">{selectedFiles.map((file, index) => <span key={`${file.name}-${index}`}>{file.name}<button type="button" onClick={() => setSelectedFiles((current) => current.filter((_, fileIndex) => fileIndex !== index))} aria-label={`Remove ${file.name}`}><X size={12} /></button></span>)}</div>}</div><input ref={chatFileInput} className="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,image/avif,video/mp4,video/webm,video/quicktime,audio/mpeg,audio/mp4,application/pdf" multiple onChange={(event) => { const chosen = Array.from(event.currentTarget.files ?? []); setSelectedFiles((current) => [...current, ...chosen].slice(0, 6)); event.currentTarget.value = ""; }} /><button className="button button-quiet chat-attach-button" type="button" aria-label="Attach photos, videos, audio, or files" title="Attach photos, videos, audio, or files" onClick={() => chatFileInput.current?.click()} disabled={sending || (conversationType === "direct" && !recipientId)}><Paperclip size={17} />Attach</button><button className="button button-primary" type="submit" disabled={sending || (!draft.trim() && selectedFiles.length === 0) || (conversationType === "direct" && !recipientId)}><Send size={15} />{sending ? "Sending…" : "Send"}</button></form>
+  </section>
     {imagePreview && <div className="chat-image-lightbox" role="presentation" onMouseDown={(event) => { if (event.currentTarget === event.target) setImagePreview(null); }}><section className="chat-image-lightbox-dialog" role="dialog" aria-modal="true" aria-label={`Image preview: ${imagePreview.name}`}><button ref={imagePreviewCloseRef} type="button" className="icon-button chat-image-lightbox-close" aria-label="Close image preview" onClick={() => setImagePreview(null)}><X size={20} /></button><div className="chat-image-lightbox-frame"><NextImage unoptimized fill sizes="92vw" src={imagePreview.src} alt={imagePreview.name} className="chat-image-lightbox-image" /></div><p className="chat-image-lightbox-name">{imagePreview.name}</p></section></div>}
   </>;
 }
@@ -1227,22 +1366,24 @@ function EventsPage({ data, user, searchMatch, openModal, run }: { data: AppData
   const [view, setView] = useState<"list" | "calendar">("list");
   const [visibleEventCount, setVisibleEventCount] = useState(6);
   const [month, setMonth] = useState(() => { const date = new Date(); return new Date(date.getFullYear(), date.getMonth(), 1); });
-  const events = [...data.events].filter((event) => searchMatch(`${event.title} ${event.category} ${event.venue} ${event.date}`)).sort((a, b) => a.date.localeCompare(b.date));
+  const allCalendarPrograms = data.calendarPrograms ?? [];
+  const calendarPrograms = allCalendarPrograms.filter((program) => searchMatch(`${program.title} ${program.venue} ${program.description}`));
+  const miniProgramTitles = new Set(allCalendarPrograms.map((program) => normalizedProgramTitle(program.title)));
+  const events = [...data.events].filter((event) => !miniProgramTitles.has(normalizedProgramTitle(event.title)) && searchMatch(`${event.title} ${event.category} ${event.venue} ${event.date}`)).sort((a, b) => a.date.localeCompare(b.date));
   const visibleEvents = events.slice(0, visibleEventCount);
   const manage = can(user.accessRoles ?? user.role, "manage_events");
   const admin = hasManagerAccess(user.accessRoles, user.role);
   const canEditCategories = admin || hasAccessRole(user.accessRoles, user.role, "Equipment Manager");
   return <>
     <PageIntro title="Production schedule" detail="Event times use the local timezone for each venue. Open an event to review the program details and checklist readiness." />
-    <div className="filter-row"><div className="segmented-control"><button className={view === "list" ? "selected" : ""} onClick={() => setView("list")}><CalendarDays size={15} />List</button><button className={view === "calendar" ? "selected" : ""} onClick={() => setView("calendar")}><CalendarDays size={15} />Calendar</button></div><div className="filter-note"><span className="equipment-dot available" />{events.length} event{events.length === 1 ? "" : "s"} in view</div>{canEditCategories && <CategoryManagerButton kind="events" openModal={openModal} />}</div>
-    {view === "calendar" ? <section className="panel event-calendar"><div className="calendar-heading"><button className="button button-small button-quiet" onClick={() => setMonth((value) => new Date(value.getFullYear(), value.getMonth() - 1, 1))}>Previous</button><h3>{month.toLocaleDateString(undefined, { month: "long", year: "numeric" })}</h3><button className="button button-small button-quiet" onClick={() => setMonth((value) => new Date(value.getFullYear(), value.getMonth() + 1, 1))}>Next</button></div><div className="calendar-grid">{["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((day) => <span className="calendar-weekday" key={day}>{day}</span>)}{Array.from({ length: 42 }, (_, index) => { const date = new Date(month.getFullYear(), month.getMonth(), 1 - month.getDay() + index); const dateKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`; const dayEvents = events.filter((event) => event.date === dateKey); return <div className={`calendar-day ${date.getMonth() !== month.getMonth() ? "outside-month" : ""}`} key={dateKey}><span>{date.getDate()}</span>{dayEvents.map((event) => <button key={event.id} title={`${event.title} · ${event.category}`} onClick={() => openModal({ type: "show-event", id: event.id })}>{event.title}</button>)}</div>; })}</div></section> : events.length ? <><div className="event-list-view">{visibleEvents.map((event) => {
+    <div className="filter-row"><div className="segmented-control"><button className={view === "list" ? "selected" : ""} onClick={() => setView("list")}><CalendarDays size={15} />List</button><button className={view === "calendar" ? "selected" : ""} onClick={() => setView("calendar")}><CalendarDays size={15} />Calendar</button></div><div className="filter-note"><span className="equipment-dot available" />{view === "list" ? `${events.length} major program${events.length === 1 ? "" : "s"}` : `${events.length} major · ${calendarPrograms.length} mini schedules`}</div>{canEditCategories && <CategoryManagerButton kind="events" openModal={openModal} />}</div>
+    {view === "calendar" ? <section className="panel event-calendar"><div className="calendar-heading"><button className="button button-small button-quiet" onClick={() => setMonth((value) => new Date(value.getFullYear(), value.getMonth() - 1, 1))}>Previous</button><h3>{month.toLocaleDateString(undefined, { month: "long", year: "numeric" })}</h3><button className="button button-small button-quiet" onClick={() => setMonth((value) => new Date(value.getFullYear(), value.getMonth() + 1, 1))}>Next</button>{manage && <button className="button button-primary button-small" onClick={() => openModal({ type: "create-calendar-program" })}><Plus size={14} />Add mini program</button>}</div><div className="calendar-legend"><span><i className="calendar-legend-major" />Major programs · crew attendance</span><span><i className="calendar-legend-mini" />Mini programs · schedule only</span></div><div className="calendar-grid">{["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((day) => <span className="calendar-weekday" key={day}>{day}</span>)}{Array.from({ length: 42 }, (_, index) => { const date = new Date(month.getFullYear(), month.getMonth(), 1 - month.getDay() + index); const dateKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`; const dayEvents = events.filter((event) => event.date === dateKey); const dayPrograms = calendarPrograms.filter((program) => program.weekday === date.getDay()); return <div className={`calendar-day ${date.getMonth() !== month.getMonth() ? "outside-month" : ""}`} key={dateKey}><span>{date.getDate()}</span>{dayEvents.map((event) => <button className="calendar-entry-major" key={event.id} title={`Major program · ${event.title} · ${event.category}`} onClick={() => openModal({ type: "show-event", id: event.id })}>{event.title}</button>)}{dayPrograms.map((program) => <button className="calendar-entry-mini" key={`${dateKey}-${program.id}`} title={`Mini program · ${program.title}`} onClick={() => openModal({ type: "show-calendar-program", id: program.id, date: dateKey })}>{program.title}</button>)}</div>; })}</div></section> : events.length ? <><div className="event-list-view">{visibleEvents.map((event) => {
       const open = selected === event.id;
       const checklistCount = data.checklistItems.filter((item) => item.eventId === event.id).length;
       const readiness = eventReadiness(event, data.checklistItems);
       const eventLead = data.profiles.find((person) => person.id === event.leadId);
-      const eventCrew = data.assignments.filter((assignment) => assignment.eventId === event.id);
-      const myAssignment = eventCrew.find((assignment) => assignment.userId === user.id);
-      
+      const eventCrew = eventAttendanceRoster(data, event.id);
+      const myAttendance = eventCrew.find((person) => person.userId === user.id);
       return <section className={`event-card ${open ? "event-card-open" : ""}`} key={event.id}>
         <button className="event-card-main" onClick={() => setSelected(open ? null : event.id)} aria-expanded={open}>
           <span className="event-date-large"><strong>{new Date(`${event.date}T12:00:00`).toLocaleDateString(undefined, { day: "2-digit" })}</strong><small>{new Date(`${event.date}T12:00:00`).toLocaleDateString(undefined, { month: "short" }).toUpperCase()}</small></span>
@@ -1250,12 +1391,13 @@ function EventsPage({ data, user, searchMatch, openModal, run }: { data: AppData
           <span className="event-badges">{event.livestream && <span title="Livestream required"><Radio size={15} /></span>}{event.recording && <span title="Recording required"><Video size={15} /></span>}{event.photography && <span title="Photography required"><CameraIcon /></span>}</span>
           <span className="event-count"><ClipboardCheck size={15} />{checklistCount} checks</span><StatusPill tone={readiness.tone}>{readiness.label}</StatusPill><ChevronDown size={17} className={`expand-chevron ${open ? "rotated" : ""}`} />
         </button>
+        {myAttendance && event.status === "Published" && <div className="event-attendance-quick"><div><strong>Your attendance: {myAttendance.response === "Accepted" ? "Attending" : myAttendance.response === "Declined" ? "Not attending" : "No response yet"}</strong><small>{eventCrew.filter((person) => person.response === "Accepted").length} attending · {eventCrew.filter((person) => person.response === "Declined").length} not attending · {eventCrew.filter((person) => person.response === "Pending").length} awaiting</small></div><div className="rsvp-buttons"><button type="button" aria-pressed={myAttendance.response === "Accepted"} className={`button button-small ${myAttendance.response === "Accepted" ? "button-primary" : "button-quiet"}`} onClick={() => void run("set_event_response", { eventId: event.id, response: "Accepted" })}>I can attend</button><button type="button" aria-pressed={myAttendance.response === "Declined"} className={`button button-small ${myAttendance.response === "Declined" ? "button-danger" : "button-quiet"}`} onClick={() => void run("set_event_response", { eventId: event.id, response: "Declined" })}>I can’t attend</button></div></div>}
         {open && (
           <div className="event-expanded">
             <div className="event-description">
-              <p>{event.description || event.publicInfo || "No description has been added."}</p>
+              <ExpandableText text={event.description || event.publicInfo || "No description has been added."} lines={4} />
               <div className="event-details-grid">
-                <span><small>SETUP · {event.timeZone}</small><strong>{displayTime(event.setupTime)}</strong></span>
+                <span><small>SETUP · {event.timeZone}</small><strong>{displayTime(event.setupTime)}</strong></span>{event.startedAt && <span><small>PROGRAM STARTED</small><strong>{formatStamp(event.startedAt)}</strong></span>}{event.endedAt && <span><small>PROGRAM ENDED</small><strong>{formatStamp(event.endedAt)}</strong></span>}
                 <span><small>EVENT LEAD</small><strong>{eventLead?.fullName ?? "Unassigned"}</strong></span>
                 <span><small>PRODUCTION</small><strong>{[event.livestream && "Livestream", event.recording && "Recording", event.photography && "Photography"].filter(Boolean).join(" · ") || "Standard coverage"}</strong></span>
                  <span><small>CURRENT PROGRAM PHASE</small><strong>{event.programPhase ?? phaseOptions(data)[0]}</strong></span>
@@ -1276,17 +1418,10 @@ function EventsPage({ data, user, searchMatch, openModal, run }: { data: AppData
               {event.publicInfo && !isStaff(user.role) && <div className="public-note">{event.publicInfo}</div>}
             </div>
             <div className="event-actions">
-              {myAssignment && event.status === "Published" && <div className="rsvp-actions">
-                <span>{myAssignment.response === "Accepted" ? "You’re attending" : myAssignment.response === "Declined" ? "You can’t attend" : "Can you attend?"}</span>
-                <div className="rsvp-buttons">
-                  <button className={"button button-small " + (myAssignment.response === "Accepted" ? "button-primary" : "button-quiet")} onClick={() => void run("set_event_response", { assignmentId: myAssignment.id, response: "Accepted" })}>I can attend</button>
-                  <button className={"button button-small " + (myAssignment.response === "Declined" ? "button-danger" : "button-quiet")} onClick={() => void run("set_event_response", { assignmentId: myAssignment.id, response: "Declined" })}>I can’t attend</button>
-                </div>
-              </div>}
               <div className="event-management-actions">
-                {manage && event.status === "Published" && !event.startedAt && <button className="button button-small button-primary event-action-button" onClick={() => void run("start_event_program", { eventId: event.id })}>Start program</button>}
-                {manage && event.status === "Published" && event.startedAt && !event.endedAt && <button className="button button-small button-danger event-action-button" onClick={() => { if (window.confirm(`End the program “${event.title}” and notify its crew?`)) void run("end_event_program", { eventId: event.id }); }}>End program</button>}
-                {admin && <button className="button button-small button-quiet event-action-button" onClick={() => openModal({ type: "event-report", id: event.id })}>Event report</button>}
+                {manage && event.status === "Published" && !event.startedAt && <button className="button button-small button-primary event-action-button" onClick={() => void run("set_event_milestone", { eventId: event.id, milestone: "started" })}><CheckCircle2 size={14} />Event started</button>}
+                {manage && event.startedAt && !event.endedAt && <button className="button button-small button-primary event-action-button" onClick={() => { if (window.confirm("End the program now and notify the team?")) void run("set_event_milestone", { eventId: event.id, milestone: "ended" }); }}>End program</button>}
+                {manage && event.startedAt && <button className="button button-small button-quiet event-action-button" onClick={() => openModal({ type: "event-report", id: event.id })}><FileText size={14} />Full report</button>}
                 {manage && event.status !== "Completed" && <button className="button button-small button-quiet event-action-button" onClick={() => openModal({ type: "edit-event", id: event.id })}>Edit</button>}
                 {manage && event.status === "Planning" && <button className="button button-small button-primary event-action-button" onClick={() => void run("publish_event", { eventId: event.id })}>Publish</button>}
                 {admin && <button className="button button-small button-danger event-action-button" onClick={() => { if (window.confirm('Delete “' + event.title + '”? Its checklist items will be removed. Incident reports will be kept.')) void run("delete_event", { eventId: event.id }); }}>Delete</button>}
@@ -1302,7 +1437,7 @@ function EventsPage({ data, user, searchMatch, openModal, run }: { data: AppData
 
 function CameraIcon() { return <Video size={15} />; }
 
-function TeamPage({ data, user, context, openModal, refreshKey }: { data: AppData; user: Profile; context: SessionContext; openModal: (state: ModalState) => void; refreshKey: number }) {
+function TeamPage({ data, user, context, openModal, doAction, refreshKey }: { data: AppData; user: Profile; context: SessionContext; openModal: (state: ModalState) => void; doAction: (action: string, payload?: Record<string, unknown>) => Promise<void>; refreshKey: number }) {
   const [accounts, setAccounts] = useState<TeamAccount[]>([]);
   const [accountsReady, setAccountsReady] = useState(false);
   const [accountError, setAccountError] = useState("");
@@ -1329,13 +1464,13 @@ function TeamPage({ data, user, context, openModal, refreshKey }: { data: AppDat
   }, [canManageAccounts, context.mode, refreshKey]);
   const roleCounts = new Map<string, number>();
   data.profiles.forEach((profile) => (profile.accessRoles ?? [profile.role]).forEach((role) => roleCounts.set(role, (roleCounts.get(role) ?? 0) + 1)));
-  const memberRows: TeamAccount[] = accountsReady ? accounts : data.profiles.map((profile) => ({ id: profile.id, fullName: profile.fullName, email: profile.email, username: profile.username ?? "", jobTitle: profile.jobTitle ?? "", avatarUrl: profile.avatarUrl, role: profile.role, accessRoles: profile.accessRoles ?? [profile.role], active: profile.active ?? true, qualification: profile.qualification, lastSignInAt: null }));
+  const memberRows: TeamAccount[] = accountsReady ? accounts : data.profiles.map((profile) => ({ id: profile.id, fullName: profile.fullName, email: profile.email, username: profile.username ?? "", jobTitle: profile.jobTitle ?? "", avatarUrl: profile.avatarUrl, role: profile.role, accessRoles: profile.accessRoles ?? [profile.role], customAccessRoles: profile.customAccessRoles ?? [], active: profile.active ?? true, qualification: profile.qualification, lastSignInAt: null }));
   return <><PageIntro title="Team member accounts" detail="Manage team accounts and access roles. Saved passwords are private; administrators can set a new one, and members can change their own." />
     {canManageAccounts && <div className="team-admin-toolbar"><div><strong>Team accounts</strong><span>{accountsReady ? `${accounts.length} sign-in accounts` : "Account setup"}</span></div><button className="button button-primary" disabled={!accountsReady} title={!accountsReady ? "Connect the account service to invite team members." : undefined} onClick={() => openModal({ type: "invite-member" })}><Plus size={15} />Add member</button></div>}
-    {canManageAccounts && !accountsReady && <div className="sop-notice team-account-notice"><ShieldCheck size={17} /><span><strong>Account management is not connected.</strong> Add the server-side account key and apply the team account migration to enable username sign-in and account changes.</span></div>}
+    {canManageAccounts && !accountsReady && !accountError && <div className="sop-notice team-account-notice"><ShieldCheck size={17} /><span><strong>Account management is not connected.</strong> Add the server-side account key and apply the team account migration to enable username sign-in and account changes.</span></div>}
     {accountError && <div className="sop-notice team-account-notice"><AlertTriangle size={17} /><span>{accountError}</span></div>}
-    <div className="team-role-strip">{accessRoles.map((role) => <div className="team-role-chip" key={role}><strong>{accountsReady ? accounts.filter((item) => (item.accessRoles ?? [item.role]).includes(role)).length : roleCounts.get(role) ?? 0}</strong><span>{role}</span></div>)}</div>
-     {memberRows.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>TEAM MEMBER</th><th>PRODUCTION ROLE</th><th>USERNAME</th><th>APP ACCESS ROLES</th>{accountsReady && <><th>PASSWORD / SIGN-IN</th><th>ACTIONS</th></>}</tr></thead><tbody>{memberRows.map((profile) => { const accountState = !profile.active ? "Disabled" : context.mode === "demo" ? "Password set" : profile.lastSignInAt ? "Account active" : "Invitation pending"; const protectedAdministrator = !administrator && (profile.accessRoles ?? [profile.role]).includes("Administrator"); const protectedTitle = protectedAdministrator ? "Only an administrator can change this account." : undefined; return <tr key={profile.id}><td><div className="table-person"><ProfileAvatar name={profile.fullName} src={profile.avatarUrl} className="avatar table-avatar" /><span><strong>{profile.fullName}</strong>{protectedAdministrator && <small className="table-subline">Administrator account · protected</small>}</span></div></td><td>{profile.jobTitle || "—"}</td><td>{profile.username || "—"}</td><td><span className="role-chip">{(profile.accessRoles ?? [profile.role]).join(" · ")}</span>{canManageAccounts && <button className="button button-small button-quiet role-edit-button" disabled={protectedAdministrator} title={protectedTitle} onClick={() => openModal({ type: "edit-member-roles", id: profile.id, member: profile })}>Edit roles</button>}</td>{accountsReady && <><td><StatusPill tone={!profile.active ? "neutral" : profile.lastSignInAt || context.mode === "demo" ? "success" : "warning"}>{accountState}</StatusPill></td><td><div className="team-account-actions"><button className="button button-small button-quiet" disabled={protectedAdministrator} title={protectedTitle} onClick={() => openModal({ type: "edit-member", id: profile.id, member: profile })}>Edit</button>{administrator && <button className="button button-small button-quiet" disabled={!profile.active} onClick={() => openModal({ type: "set-member-password", member: profile })}>Set password</button>}</div></td></>}</tr>; })}</tbody></table></div> : <EmptyState icon={Users} title={canManageAccounts && accountsReady ? "No team accounts yet" : "Team details are restricted"} detail="Add a member with a username and one or more app access roles." />}
+    <div className="team-role-strip">{accessRoles.map((role) => <div className="team-role-chip" key={role}><strong>{accountsReady ? accounts.filter((item) => (item.accessRoles ?? [item.role]).includes(role)).length : roleCounts.get(role) ?? 0}</strong><span>{role}</span></div>)}{data.roleCatalog?.access.filter((role) => role.active).map((role) => <div className="team-role-chip" key={role.id}><strong>{memberRows.filter((item) => item.customAccessRoles?.includes(role.id)).length}</strong><span>{role.name}</span></div>)}</div>
+    {memberRows.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>TEAM MEMBER</th><th>PRODUCTION ROLE</th><th>USERNAME</th><th>APP ACCESS ROLES</th>{accountsReady && <><th>PASSWORD / SIGN-IN</th><th>ACTIONS</th></>}</tr></thead><tbody>{memberRows.map((profile) => { const accountState = !profile.active ? "Disabled" : context.mode === "demo" ? "Password set" : profile.lastSignInAt ? "Account active" : profile.emailConfirmed ? "Email confirmed" : "Invitation pending"; const protectedAdministrator = !administrator && (profile.accessRoles ?? [profile.role]).includes("Administrator"); const protectedTitle = protectedAdministrator ? "Only an administrator can change this account." : undefined; return <tr key={profile.id}><td><div className="table-person"><ProfileAvatar name={profile.fullName} src={profile.avatarUrl} className="avatar table-avatar" /><span><strong>{profile.fullName}</strong>{protectedAdministrator && <small className="table-subline">Administrator account · protected</small>}</span></div></td><td>{profile.jobTitle || "—"}</td><td>{profile.username || "—"}</td><td><span className="role-chip">{(profile.accessRoles ?? [profile.role]).join(" · ")}</span>{profile.customAccessRoles?.map((roleId) => data.roleCatalog?.access.find((role) => role.id === roleId)?.name).filter(Boolean).map((role) => <span className="role-chip custom-role-chip" key={role}>{role}</span>)}{canManageAccounts && <button type="button" className="text-button team-manage-roles" disabled={protectedAdministrator} title={protectedTitle} onClick={() => openModal({ type: "edit-member-roles", id: profile.id, member: profile })}>Manage roles</button>}</td>{accountsReady && <><td><StatusPill tone={!profile.active ? "neutral" : profile.lastSignInAt || profile.emailConfirmed || context.mode === "demo" ? "success" : "warning"}>{accountState}</StatusPill></td><td><div className="team-account-actions"><button className="button button-small button-quiet" disabled={protectedAdministrator} title={protectedTitle} onClick={() => openModal({ type: "edit-member", id: profile.id, member: profile })}>Edit</button>{administrator && <><button className="button button-small button-quiet" disabled={!profile.active} onClick={() => openModal({ type: "set-member-password", member: profile })}>Set password</button>{context.mode === "supabase" && profile.active && !profile.emailConfirmed && <button className="button button-small button-primary" onClick={() => void doAction("team_activate_invitation", { memberId: profile.id })}>Activate invite</button>}</>}</div></td></>}</tr>; })}</tbody></table></div> : <EmptyState icon={Users} title={canManageAccounts && accountsReady ? "No team accounts yet" : "Team details are restricted"} detail="Add a member with a username and one or more app access roles." />}
   </>;
 }
 
@@ -1370,7 +1505,7 @@ function EquipmentPage({ data, user, searchMatch, openModal, run }: { data: AppD
       const availableQuantity = asset.condition === "Good" && ["Available", "Checked out"].includes(asset.status) ? Math.max(0, totalQuantity - borrowedQuantity) : 0;
       const hasActiveAssetLoan = activeAssetLoans.length > 0;
       const displayStatus = asset.status === "Under maintenance" || asset.status === "Damaged" || asset.status === "Missing" || asset.status === "Retired" ? asset.status : availableQuantity === 0 && borrowedQuantity > 0 ? "Borrowed" : borrowedQuantity > 0 ? "Partially borrowed" : asset.status;
-      return <section className="asset-card" key={asset.id}><div className="asset-card-head"><span className="asset-category-icon">{asset.category.toLowerCase().includes("audio") || asset.category.toLowerCase().includes("microphone") ? <Headphones size={19} /> : asset.category.toLowerCase().includes("cable") ? <Wrench size={19} /> : <Video size={19} />}</span><StatusPill tone={displayStatus === "Available" ? "success" : ["Under maintenance", "Damaged", "Missing"].includes(displayStatus) ? "danger" : borrowedQuantity > 0 ? "warning" : "neutral"}>{displayStatus}</StatusPill></div><span className="asset-code">{asset.assetCode} · {asset.category}</span><h3>{asset.name}</h3><div className="asset-spec-row"><span><small>LOCATION</small>{asset.location || "Not recorded"}</span><span><small>CONDITION</small>{asset.condition}</span><span><small>STOCK</small>{totalQuantity} total · {borrowedQuantity} borrowed · {availableQuantity} available</span></div>{asset.model && <p className="asset-notes">{asset.model}{asset.notes ? " · " + asset.notes : ""}</p>}{activeBorrowers.length > 0 && <div className="asset-borrowers"><div className="asset-borrowers-heading"><Users size={14} /><strong>Checked out by</strong></div>{activeBorrowers.map(({ loan: activeLoan, profile }) => <div className="asset-borrower" key={activeLoan.id}><span><strong>{profile?.fullName ?? "Team member"}</strong><small>{activeLoan.quantity ?? 1} unit{(activeLoan.quantity ?? 1) === 1 ? "" : "s"} · {formatStamp(activeLoan.issuedAt)}</small>{activeLoan.checkoutNotes && <small>Handoff details: {activeLoan.checkoutNotes}</small>}</span></div>)}</div>}
+      return <section className="asset-card" key={asset.id} onClick={(event) => { if (!(event.target as HTMLElement).closest("button, a, input, select")) openModal({ type: "show-asset", id: asset.id }); }}><div className="asset-card-head"><span className="asset-category-icon">{asset.category.toLowerCase().includes("audio") || asset.category.toLowerCase().includes("microphone") ? <Headphones size={19} /> : asset.category.toLowerCase().includes("cable") ? <Wrench size={19} /> : <Video size={19} />}</span><StatusPill tone={displayStatus === "Available" ? "success" : ["Under maintenance", "Damaged", "Missing"].includes(displayStatus) ? "danger" : borrowedQuantity > 0 ? "warning" : "neutral"}>{displayStatus}</StatusPill></div><button type="button" className="asset-detail-button" onClick={() => openModal({ type: "show-asset", id: asset.id })}>{asset.imageUrl ? <NextImage unoptimized src={asset.imageUrl} alt="" width={72} height={58} /> : <span className="asset-detail-button-icon"><HardDrive size={21} /></span>}<span><span className="asset-code">{asset.assetCode} · {asset.category}</span><strong>{asset.name}</strong><small>Open full details and photo</small></span><ArrowRight size={16} /></button><div className="asset-spec-row"><span><small>LOCATION</small>{asset.location || "Not recorded"}</span><span><small>CONDITION</small>{asset.condition}</span><span><small>STOCK</small>{totalQuantity} total · {borrowedQuantity} borrowed · {availableQuantity} available</span></div>{asset.model && <p className="asset-notes">{asset.model}{asset.notes ? " · " + asset.notes : ""}</p>}{activeBorrowers.length > 0 && <div className="asset-borrowers"><div className="asset-borrowers-heading"><Users size={14} /><strong>Checked out by</strong></div>{activeBorrowers.map(({ loan: activeLoan, profile }) => <div className="asset-borrower" key={activeLoan.id}><span><strong>{profile?.fullName ?? "Team member"}</strong><small>{activeLoan.quantity ?? 1} unit{(activeLoan.quantity ?? 1) === 1 ? "" : "s"} · {formatStamp(activeLoan.issuedAt)}</small>{activeLoan.checkoutNotes && <small>Handoff details: {activeLoan.checkoutNotes}</small>}</span></div>)}</div>}
         {(manage || admin || (isAdministrator && assetLoans.length > 0)) && <div className="asset-actions">{manage && availableQuantity > 0 && <button className="button button-small button-primary" onClick={() => openModal({ type: "checkout-equipment", id: asset.id })}><ArrowDownToLine size={14} />Log handoff</button>}{manage && activeAssetLoans.map((activeLoan) => { const borrowerName = data.profiles.find((person) => person.id === activeLoan.borrowerId)?.fullName ?? "team member"; return <button key={activeLoan.id} className="button button-small button-quiet" title={`Record return for ${borrowerName}`} onClick={() => openModal({ type: "return-equipment", id: activeLoan.id })}>Return · {borrowerName}</button>; })}{admin && <button className="button button-small button-quiet" onClick={() => openModal({ type: "edit-asset", id: asset.id })}>Edit asset</button>}{isAdministrator && assetLoans.length > 0 && <button className="button button-small button-quiet danger-text" disabled={hasActiveAssetLoan} title={hasActiveAssetLoan ? "Return all current loans before deleting history" : "Delete all borrowing history for this item"} onClick={() => { if (window.confirm(`Delete all ${assetLoans.length} borrowing history record${assetLoans.length === 1 ? "" : "s"} for ${asset.name}? This cannot be undone.`)) void run("delete_equipment_history", { assetId: asset.id }); }}>Delete all history</button>}</div>}
       </section>;
     })}</div> : <EmptyState icon={HardDrive} title={selectedCategory === "All" ? "No equipment to show" : `No ${selectedCategory} equipment to show`} detail={manage ? "Add inventory records or adjust your search." : "No equipment loans are linked to your account yet."} />}
@@ -1418,149 +1553,6 @@ function ChecklistsPage({ data, user, openModal, run }: { data: AppData; user: P
   </>;
 }
 
-function defaultSopContent(sop?: AppData["sops"][number]): SopContentBlock[] {
-  if (sop?.contentBlocks?.length) return sop.contentBlocks;
-  const blocks: SopContentBlock[] = [];
-  if (sop?.summary) blocks.push({ kind: "body", text: sop.summary, fontSize: 16 });
-  for (const step of sop?.steps ?? []) blocks.push({ kind: "body", text: step, fontSize: 16 });
-  return blocks;
-}
-function sopImageSource(block: Extract<SopContentBlock, { kind: "image" }>, sopId: string) {
-  return block.dataUrl ?? (block.path ? `/api/sops/media?path=${encodeURIComponent(block.path)}&sopId=${encodeURIComponent(sopId)}` : "");
-}
-function escapeEditorMarkup(value: string) {
-  return value.replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character] ?? character);
-}
-function sopBlocksToEditorHtml(blocks: SopContentBlock[], sopId: string) {
-  return blocks.map((block) => {
-    if (block.kind === "image") {
-      const src = escapeEditorMarkup(sopImageSource(block, sopId));
-      return `<p><img data-iac-sop-image="true" data-sop-path="${escapeEditorMarkup(block.path ?? "")}" data-sop-data-url="${escapeEditorMarkup(block.dataUrl ?? "")}" alt="${escapeEditorMarkup(block.alt)}" src="${src}" /></p>`;
-    }
-    const tag = block.kind === "title" ? "h1" : block.kind === "heading" ? "h2" : block.kind === "subheading" ? "h3" : "p";
-    const fontSize = Math.min(48, Math.max(10, block.fontSize));
-    return `<${tag} style="font-size:${fontSize}px">${escapeEditorMarkup(block.text)}</${tag}>`;
-  }).join("") || "<p><br></p>";
-}
-function sopEditorHtmlToBlocks(root: HTMLDivElement): SopContentBlock[] {
-  const blocks: SopContentBlock[] = [];
-  const defaults = { title: 32, heading: 24, subheading: 19, body: 16 };
-  const appendText = (text: string, kind: "title" | "heading" | "subheading" | "body", fontSize: number) => {
-    if (!text) return;
-    const previous = blocks.at(-1);
-    if (previous && previous.kind !== "image" && previous.kind === kind && previous.fontSize === fontSize) previous.text += text;
-    else blocks.push({ kind, text, fontSize });
-  };
-  const walk = (node: Node, kind: "title" | "heading" | "subheading" | "body", fontSize: number) => {
-    if (node.nodeType === Node.TEXT_NODE) { appendText(node.textContent ?? "", kind, fontSize); return; }
-    if (!(node instanceof HTMLElement)) return;
-    if (node.tagName === "IMG" && node.dataset.iacSopImage === "true") {
-      const image = node as HTMLImageElement;
-      const path = node.dataset.sopPath ?? "";
-      const dataUrl = node.dataset.sopDataUrl ?? "";
-      if (Boolean(path) !== Boolean(dataUrl)) blocks.push({ kind: "image", ...(path ? { path } : { dataUrl }), alt: image.alt });
-      return;
-    }
-    if (node.tagName === "BR") { appendText("\n", kind, fontSize); return; }
-    const nextKind = node.tagName === "H1" ? "title" : node.tagName === "H2" ? "heading" : node.tagName === "H3" ? "subheading" : kind;
-    const parsedSize = Number.parseFloat(node.style.fontSize);
-    const nextSize = Number.isFinite(parsedSize) ? Math.min(48, Math.max(10, Math.round(parsedSize))) : node.tagName.startsWith("H") ? defaults[nextKind] : fontSize;
-    if (["P", "DIV", "H1", "H2", "H3", "LI"].includes(node.tagName) && blocks.length && blocks.at(-1)?.kind !== "image") appendText("\n", nextKind, nextSize);
-    for (const child of Array.from(node.childNodes)) walk(child, nextKind, nextSize);
-  };
-  for (const child of Array.from(root.childNodes)) walk(child, "body", 16);
-  return blocks.filter((block) => block.kind === "image" || Boolean(block.text.trim()));
-}
-function RichSopEditor({ mode, sopId, initialBlocks }: { mode: SessionContext["mode"]; sopId?: string; initialBlocks: SopContentBlock[] }) {
-  const [blocks, setBlocks] = useState<SopContentBlock[]>(initialBlocks);
-  const [uploading, setUploading] = useState(false);
-  const [error, setError] = useState("");
-  const editorRef = useRef<HTMLDivElement>(null);
-  const savedSelection = useRef<Range | null>(null);
-  const [initialHtml] = useState(() => sopBlocksToEditorHtml(initialBlocks, sopId ?? "draft"));
-  const syncEditor = () => { if (editorRef.current) setBlocks(sopEditorHtmlToBlocks(editorRef.current)); };
-  const rememberSelection = () => {
-    const editor = editorRef.current;
-    const selection = window.getSelection();
-    if (editor && selection?.rangeCount && editor.contains(selection.anchorNode)) savedSelection.current = selection.getRangeAt(0).cloneRange();
-  };
-  const applyBlockFormat = (tag: "h1" | "h2" | "h3" | "p") => {
-    const editor = editorRef.current;
-    if (!editor) return;
-    editor.focus();
-    document.execCommand("formatBlock", false, tag);
-    syncEditor();
-  };
-  const applyFontSize = (event: ChangeEvent<HTMLSelectElement>) => {
-    const editor = editorRef.current;
-    const range = savedSelection.current;
-    const size = Number(event.currentTarget.value);
-    if (!editor || !range || !editor.contains(range.commonAncestorContainer) || range.collapsed) { setError("Select the text you want to resize, then choose a font size."); return; }
-    editor.focus();
-    const selection = window.getSelection();
-    if (selection) { selection.removeAllRanges(); selection.addRange(range); }
-    const span = document.createElement("span"); span.style.fontSize = `${size}px`;
-    try { range.surroundContents(span); }
-    catch { span.append(range.extractContents()); range.insertNode(span); }
-    syncEditor();
-    rememberSelection();
-  };
-  const uploadImage = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.currentTarget.files?.[0]; event.currentTarget.value = "";
-    if (!file) return;
-    setUploading(true); setError("");
-    try {
-      if (!file.type.startsWith("image/") || file.size > 15 * 1024 * 1024) throw new Error("Choose a JPG, PNG, WebP, or GIF image under 15 MB.");
-      if (mode === "demo") {
-        if (file.size > 2_000_000) throw new Error("Local demo SOP images must be 2 MB or smaller.");
-        const dataUrl = await fileAsDataUrl(file);
-        insertEditorImage({ kind: "image", dataUrl, alt: file.name });
-      } else {
-        const form = new FormData(); form.append("file", file); form.append("sopId", sopId ?? "draft");
-        const response = await fetch("/api/sops/media", { method: "POST", cache: "no-store", body: form });
-        const result = await response.json() as { path?: string; error?: string };
-        if (!response.ok || !result.path) throw new Error(result.error ?? "SOP image upload failed.");
-        insertEditorImage({ kind: "image", path: result.path, alt: file.name });
-      }
-    } catch (cause) { setError(cause instanceof Error ? cause.message : "This image could not be added."); }
-    finally { setUploading(false); }
-  };
-  const insertEditorImage = (block: Extract<SopContentBlock, { kind: "image" }>) => {
-    const editor = editorRef.current;
-    if (!editor) return;
-    const image = document.createElement("img");
-    image.dataset.iacSopImage = "true"; image.dataset.sopPath = block.path ?? ""; image.dataset.sopDataUrl = block.dataUrl ?? "";
-    image.src = sopImageSource(block, sopId ?? "draft"); image.alt = block.alt || "Procedure image"; image.contentEditable = "false";
-    image.className = "rich-sop-inline-image";
-    const range = savedSelection.current;
-    if (range && editor.contains(range.commonAncestorContainer)) {
-      range.deleteContents(); range.insertNode(image);
-      const spacer = document.createTextNode("\u00a0"); range.setStartAfter(image); range.insertNode(spacer); range.setStartAfter(spacer); range.collapse(true);
-      const selection = window.getSelection(); selection?.removeAllRanges(); selection?.addRange(range);
-    } else {
-      const paragraph = document.createElement("p"); paragraph.append(image, document.createTextNode("\u00a0")); editor.append(paragraph);
-    }
-    editor.focus(); syncEditor();
-  };
-  const onEditorPaste = (event: React.ClipboardEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    document.execCommand("insertText", false, event.clipboardData.getData("text/plain"));
-    syncEditor();
-  };
-  return <section className="rich-sop-editor"><div className="rich-sop-toolbar" aria-label="Format procedure text"><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("h1")}>Title</button><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("h2")}>Heading</button><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("h3")}>Subheading</button><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("p")}>Body text</button><label className="rich-sop-font-size"><span>Font size</span><select aria-label="Font size" defaultValue="16" onMouseDown={rememberSelection} onChange={applyFontSize}>{[10,12,14,16,18,20,24,28,32,40,48].map((size) => <option value={size} key={size}>{size} px</option>)}</select></label><label className="rich-sop-image-button" onMouseDown={rememberSelection}><ImagePlus size={15} />{uploading ? "Uploading…" : "Insert image"}<input type="file" accept="image/jpeg,image/png,image/webp,image/gif" onClick={rememberSelection} onChange={uploadImage} disabled={uploading} /></label></div>
-    <div ref={editorRef} className="rich-sop-canvas" contentEditable suppressContentEditableWarning role="textbox" aria-label="Full SOP procedure editor" aria-multiline="true" dangerouslySetInnerHTML={{ __html: initialHtml }} onInput={() => { setError(""); syncEditor(); }} onMouseUp={rememberSelection} onKeyUp={rememberSelection} onPaste={onEditorPaste} />
-    <p className="rich-sop-editor-help">Write the entire procedure in one editor. Select text to resize it. Use the toolbar for titles and headings; insert images at the current cursor. Select an image and press Backspace to remove it.</p>
-    <input type="hidden" name="richContent" value={JSON.stringify(blocks)} />
-    {error && <small role="alert" className="rich-sop-error">{error}</small>}
-    {!blocks.length && <div className="rich-sop-empty">Write instructions or insert an image in the procedure editor.</div>}</section>;
-}
-function SopRichContentView({ sop }: { sop: AppData["sops"][number] }) {
-  const [expanded, setExpanded] = useState(false);
-  const blocks = defaultSopContent(sop);
-  const visible = expanded ? blocks : blocks.slice(0, 6);
-  return <><div className="sop-rich-reader">{visible.map((block, index) => block.kind === "image" ? <div className="sop-rich-reader-image" key={`sop-image-${index}`}><NextImage unoptimized src={sopImageSource(block, sop.id)} alt={block.alt || "Procedure image"} width={920} height={560} /></div> : <div className={`sop-rich-reader-text sop-rich-${block.kind}`} style={{ fontSize: `${block.fontSize}px` }} key={`sop-text-${index}`}>{block.text}</div>)}</div>{blocks.length > 6 && <button type="button" className="button button-small button-quiet sop-show-more" onClick={() => setExpanded((value) => !value)}>{expanded ? "Show less" : `Show more (${blocks.length - 6} sections)`}</button>}</>;
-}
-
 function SopPage({ data, user, searchMatch, openModal, run }: { data: AppData; user: Profile; searchMatch: (value: string) => boolean; openModal: (state: ModalState) => void; run: (action: string, payload?: Record<string, unknown>) => Promise<void> }) {
   const [category, setCategory] = useState("All procedures");
   const [showAll, setShowAll] = useState(false);
@@ -1572,7 +1564,7 @@ function SopPage({ data, user, searchMatch, openModal, run }: { data: AppData; u
   return <><PageIntro title="Standard operating procedures" detail="Published procedures are available to the team. Draft technical templates require review before use." />
     <div className="sop-notice"><ShieldCheck size={18} /><span><strong>Technical details require local verification.</strong> This library contains development templates only. Do not assume a device configuration, wiring path, address, or credential from an unreviewed draft.</span></div>
     <div className="filter-row"><div className="category-tabs">{categories.map((item) => <button className={category === item ? "active" : ""} key={item} onClick={() => setCategory(item)}>{item}</button>)}</div><div className="filter-note"><BookOpen size={14} />{data.sops.filter((item) => item.status === "Published").length} published</div>{canEditCategories && <CategoryManagerButton kind="sops" openModal={openModal} />}{!manager && <button className={`button button-small ${showAll ? "button-primary" : "button-quiet"}`} onClick={() => setShowAll((value) => !value)}>{showAll ? "Show assigned SOPs" : "See all SOPs"}</button>}</div>
-     {sops.length ? <div className="sop-grid">{sops.map((sop) => <article className="sop-card" key={sop.id}><button type="button" className="sop-card-open" onClick={() => openModal({ type: "read-sop", id: sop.id })}><div className="sop-card-top"><span className="sop-card-icon"><BookOpen size={18} /></span><StatusPill tone={sop.status === "Published" ? "success" : "warning"}>{sop.status}</StatusPill></div><span className="asset-code">{sop.category.toUpperCase()} · VERSION {sop.version}</span><h3>{sop.title}</h3><p>{sop.summary}</p><div className="sop-card-foot"><span>{sop.contentBlocks?.length ?? sop.steps.length} sections</span><span>{sop.reviewRequired ? "Review required" : `Updated ${formatStamp(sop.updatedAt)}`}<ArrowRight size={14} /></span></div></button>{manager && <div className="sop-manager-actions"><button type="button" className="button button-small button-quiet sop-audience-button" onClick={() => openModal({ type: "edit-sop-audience", id: sop.id })}>Choose crew visibility</button><button type="button" className="button button-small button-quiet" onClick={() => openModal({ type: "edit-sop", id: sop.id })}>Edit</button><button type="button" className="button button-small button-quiet danger-text" onClick={() => { if (window.confirm(`Delete “${sop.title}” and its saved versions? This cannot be undone.`)) void run("delete_sop", { sopId: sop.id }); }}>Delete</button></div>}</article>)}</div> : <EmptyState icon={BookOpen} title="No procedures match" detail="Try a different category or search phrase." />}
+    {sops.length ? <div className="sop-grid">{sops.map((sop) => <article className="sop-card" key={sop.id}><button type="button" className="sop-card-open" onClick={() => openModal({ type: "read-sop", id: sop.id })}><div className="sop-card-top"><span className="sop-card-icon"><BookOpen size={18} /></span><StatusPill tone={sop.status === "Published" ? "success" : "warning"}>{sop.status}</StatusPill></div><span className="asset-code">{sop.category.toUpperCase()} · VERSION {sop.version}</span><h3>{sop.title}</h3><p>{sop.summary}</p><div className="sop-card-foot"><span>{sop.steps.length} steps · {sop.photos?.length ?? 0} photos</span><span>{sop.reviewRequired ? "Review required" : `Updated ${formatStamp(sop.updatedAt)}`}<ArrowRight size={14} /></span></div></button>{manager && <div className="sop-card-admin-actions"><button type="button" className="button button-small button-quiet" onClick={() => openModal({ type: "edit-sop", id: sop.id })}><Pencil size={14} />Edit SOP</button><button type="button" className="button button-small button-quiet" onClick={() => openModal({ type: "edit-sop-audience", id: sop.id })}>Crew visibility</button><button type="button" className="button button-small button-quiet danger-text" onClick={() => { if (window.confirm(`Delete “${sop.title}”? This cannot be undone.`)) void run("delete_sop", { sopId: sop.id }); }}><Trash2 size={14} />Delete</button></div>}</article>)}</div> : <EmptyState icon={BookOpen} title="No procedures match" detail="Try a different category or search phrase." />}
   </>;
 }
 
@@ -1587,7 +1579,8 @@ function IncidentPhotosField({ initialValue = [] }: { initialValue?: string[] })
     for (const file of files) {
       if (!file.type.startsWith("image/") || file.size > 15 * 1024 * 1024) { setError("Choose image files smaller than 15 MB each."); continue; }
       try {
-        const url = URL.createObjectURL(file);
+        const normalizedFile = await normalizeBrowserImage(file, 1200);
+        const url = URL.createObjectURL(normalizedFile);
         const data = await new Promise<string>((resolve, reject) => {
           const image = new Image();
           image.onload = () => {
@@ -1604,7 +1597,7 @@ function IncidentPhotosField({ initialValue = [] }: { initialValue?: string[] })
         });
         if (data.length > 480_000) { setError("One photo is too large after compression. Choose a smaller image."); continue; }
         converted.push(data);
-      } catch { setError("A photo could not be opened. Try another image."); }
+    } catch (failure) { setError(failure instanceof Error ? failure.message : "A photo could not be opened. Try a JPG, PNG, or WebP image."); }
     }
     setPhotos((current) => [...current, ...converted].slice(0, 5));
     if (converted.length) setError("");
@@ -1625,7 +1618,7 @@ function IncidentsPage({ data, user, openModal, run }: { data: AppData; user: Pr
   return <><PageIntro title="Incident log" detail="Record equipment faults, production interruptions, and follow-up actions. Urgent issues are surfaced to media leads." />
     <div className="incident-summary"><div><span>Open</span><strong>{incidents.filter((item) => ["Open", "Acknowledged", "In progress"].includes(item.status)).length}</strong></div><div><span>High severity</span><strong className="danger-text">{incidents.filter((item) => ["High", "Critical"].includes(item.severity) && !["Resolved", "Closed"].includes(item.status)).length}</strong></div><div><span>Resolved</span><strong>{incidents.filter((item) => item.status === "Resolved").length}</strong></div></div>
     {canReport && <div className="incident-toolbar">{canEditCategories && <CategoryManagerButton kind="incidents" openModal={openModal} />}<button className="button button-primary button-small" onClick={() => openModal({ type: "report-incident" })}><Plus size={14} />Report issue</button></div>}
-    {incidents.length ? <div className="incident-list">{incidents.map((incident) => { const reporter = data.profiles.find((item) => item.id === incident.reportedBy); const event = data.events.find((item) => item.id === incident.eventId); const asset = data.assets.find((item) => item.id === incident.assetId); const severityTone = ["Critical", "High"].includes(incident.severity) ? "danger" : incident.severity === "Medium" ? "warning" : "neutral"; const ownIncident = incident.reportedBy === user.id; return <article className="incident-card" key={incident.id}><span className={`incident-icon incident-${severityTone}`}><AlertTriangle size={18} /></span><div className="incident-main"><div className="incident-title-row"><div><span className="eyebrow">{incident.category} · {formatStamp(incident.createdAt)}</span><h3>{incident.description}</h3></div><StatusPill tone={severityTone}>{incident.severity}</StatusPill></div><div className="incident-meta"><span>Reported by <strong>{reporter?.fullName ?? "Team member"}</strong></span>{event && <span><CalendarDays size={13} />{event.title}</span>}{asset && <span><HardDrive size={13} />{asset.assetCode} · {asset.name}</span>}<StatusPill tone={incident.status === "Resolved" || incident.status === "Closed" ? "success" : incident.status === "Open" ? "warning" : "neutral"}>{incident.status}</StatusPill></div><p className="incident-full-description">{incident.description}</p>{incident.immediateAction && <div className="resolution-note"><Wrench size={14} /><strong>Action taken:</strong> {incident.immediateAction}</div>}{incident.photos?.length ? <div className="incident-attachments">{incident.photos.map((photo, index) => <a href={photo} target="_blank" rel="noreferrer" key={`${incident.id}-photo-${index}`}><NextImage unoptimized src={photo} alt={`Incident evidence ${index + 1}`} width={140} height={100} /></a>)}</div> : null}{incident.resolution && <div className="resolution-note"><CheckCircle2 size={14} /><strong>Job completed:</strong> {incident.resolution}</div>}{ownIncident && !["Resolved", "Closed"].includes(incident.status) && <button className="button button-small button-quiet incident-resolve" onClick={() => openModal({ type: "complete-own-incident", id: incident.id })}>Mark job completed</button>}{isAdmin && !["Resolved", "Closed"].includes(incident.status) && <button className="button button-small button-quiet incident-resolve" onClick={() => openModal({ type: "resolve-incident", id: incident.id })}>Record resolution</button>}{isAdmin && <button className="button button-small button-quiet incident-resolve" onClick={() => openModal({ type: "edit-incident", id: incident.id })}>Edit incident</button>}{isAdministrator && <button className="button button-small button-quiet danger-text incident-resolve" title="Permanently delete this incident" onClick={() => { if (window.confirm(`Delete this incident reported by ${reporter?.fullName ?? "a team member"}? This cannot be undone.`)) void run("delete_incident", { incidentId: incident.id }); }}><Trash2 size={13} />Delete incident</button>}</div></article>; })}</div> : <EmptyState icon={CheckCircle2} title="No incidents reported" detail="When a fault or interruption occurs, record it so the team can follow through." action={canReport && <button className="button button-primary" onClick={() => openModal({ type: "report-incident" })}><Plus size={15} />Report issue</button>} />}
+    {incidents.length ? <div className="incident-list">{incidents.map((incident) => { const reporter = data.profiles.find((item) => item.id === incident.reportedBy); const event = data.events.find((item) => item.id === incident.eventId); const asset = data.assets.find((item) => item.id === incident.assetId); const severityTone = ["Critical", "High"].includes(incident.severity) ? "danger" : incident.severity === "Medium" ? "warning" : "neutral"; const ownIncident = incident.reportedBy === user.id; return <article className="incident-card" key={incident.id}><span className={`incident-icon incident-${severityTone}`}><AlertTriangle size={18} /></span><div className="incident-main"><div className="incident-title-row"><div><span className="eyebrow">{incident.category} · {formatStamp(incident.createdAt)}</span><h3>{incident.description}</h3></div><StatusPill tone={severityTone}>{incident.severity}</StatusPill></div><div className="incident-meta"><span>Reported by <strong>{reporter?.fullName ?? "Team member"}</strong></span>{event && <span><CalendarDays size={13} />{event.title}</span>}{asset && <span><HardDrive size={13} />{asset.assetCode} · {asset.name}</span>}<StatusPill tone={incident.status === "Resolved" || incident.status === "Closed" ? "success" : incident.status === "Open" ? "warning" : "neutral"}>{incident.status}</StatusPill></div><ExpandableText className="incident-full-description" text={incident.description} lines={4} />{incident.immediateAction && <div className="resolution-note"><Wrench size={14} /><strong>Action taken:</strong> {incident.immediateAction}</div>}{incident.photos?.length ? <div className="incident-attachments">{incident.photos.map((photo, index) => <a href={photo} target="_blank" rel="noreferrer" key={`${incident.id}-photo-${index}`}><NextImage unoptimized src={photo} alt={`Incident evidence ${index + 1}`} width={140} height={100} /></a>)}</div> : null}{incident.resolution && <div className="resolution-note"><CheckCircle2 size={14} /><strong>Job completed:</strong> {incident.resolution}</div>}{ownIncident && !["Resolved", "Closed"].includes(incident.status) && <button className="button button-small button-quiet incident-resolve" onClick={() => openModal({ type: "complete-own-incident", id: incident.id })}>Mark job completed</button>}{isAdmin && !["Resolved", "Closed"].includes(incident.status) && <button className="button button-small button-quiet incident-resolve" onClick={() => openModal({ type: "resolve-incident", id: incident.id })}>Record resolution</button>}{isAdmin && <button className="button button-small button-quiet incident-resolve" onClick={() => openModal({ type: "edit-incident", id: incident.id })}>Edit incident</button>}{isAdministrator && <button className="button button-small button-quiet danger-text incident-resolve" title="Permanently delete this incident" onClick={() => { if (window.confirm(`Delete this incident reported by ${reporter?.fullName ?? "a team member"}? This cannot be undone.`)) void run("delete_incident", { incidentId: incident.id }); }}><Trash2 size={13} />Delete incident</button>}</div></article>; })}</div> : <EmptyState icon={CheckCircle2} title="No incidents reported" detail="When a fault or interruption occurs, record it so the team can follow through." action={canReport && <button className="button button-primary" onClick={() => openModal({ type: "report-incident" })}><Plus size={15} />Report issue</button>} />}
   </>;
 }
 
@@ -1681,6 +1674,10 @@ function NotificationsPage({ data, user, run, currentTime }: { data: AppData; us
   const managerCutoff = currentTime - 24 * 60 * 60 * 1000;
   const readCutoff = currentTime - 30 * 60 * 1000;
   const notifications = data.notifications.filter((item) => {
+    if (item.href.startsWith("time-alarm:")) {
+      const alarmId = item.href.slice("time-alarm:".length);
+      if (data.timeAlarms.some((alarm) => alarm.id === alarmId && alarm.completedAt)) return false;
+    }
     if (manager && Date.parse(item.date) < managerCutoff) return false;
     if (manager) {
       if (managerView === "sent" ? item.senderId !== user.id || item.userId === user.id : item.userId !== user.id) return false;
@@ -1706,7 +1703,7 @@ function NotificationsPage({ data, user, run, currentTime }: { data: AppData; us
       const canMarkRead = item.userId === user.id && !item.read && !alarmId;
       return <article className={`notification-card ${item.read ? "read" : "unread"}`} key={item.id}>
         <span className="notification-symbol"><Bell size={17} /></span>
-        <span className="notification-copy"><strong>{item.title}</strong><small>{item.detail}</small><em>{formatStamp(item.date)}</em>
+        <span className="notification-copy"><strong>{item.title}</strong><ExpandableText text={item.detail} lines={2} className="notification-detail-expand" /><em>{formatStamp(item.date)}</em>
           {manager && managerView === "sent" && <small className="notification-read-status">To {recipient?.fullName ?? "Team member"} · {item.read ? `Read${item.readAt ? ` ${formatStamp(item.readAt)}` : ""}` : "Unread"}</small>}
           {manager && managerView === "received" && showAll && <small className="notification-read-status">You · {item.read ? `Read${item.readAt ? ` ${formatStamp(item.readAt)}` : ""}` : "Unread"}</small>}
         </span>
@@ -1716,7 +1713,7 @@ function NotificationsPage({ data, user, run, currentTime }: { data: AppData; us
   </>;
 }
 
-function SettingsPage({ data, context, openModal, refreshKey }: { data: AppData; context: SessionContext; openModal: (state: ModalState) => void; refreshKey: number }) {
+function SettingsPage({ data, context, openModal, doAction, refreshKey }: { data: AppData; context: SessionContext; openModal: (state: ModalState) => void; doAction: (action: string, payload?: Record<string, unknown>) => Promise<void>; refreshKey: number }) {
   const [pinSecurity, setPinSecurity] = useState<{ pinConfigured: boolean; failedAttempts: { createdAt: string; device: string }[] } | null>(null);
   const [pinUnlocked, setPinUnlocked] = useState(false);
   const [pinBusy, setPinBusy] = useState(false);
@@ -1776,6 +1773,7 @@ function SettingsPage({ data, context, openModal, refreshKey }: { data: AppData;
     Photography: "Assigned checklists, photo coverage, and equipment viewing.",
   };
   const canManageWorkspace = hasManagerAccess(context.user.accessRoles, context.user.role);
+  const isAdministrator = hasAccessRole(context.user.accessRoles, context.user.role, "Administrator");
   if (!pinUnlocked) return <section className="panel settings-pin-gate"><div className="settings-pin-icon"><ShieldCheck size={23} /></div><span className="eyebrow">PRIVATE ADMINISTRATION</span><h2>{pinSecurity?.pinConfigured ? "Enter your settings PIN" : "Create a settings PIN"}</h2><p>{pinSecurity?.pinConfigured ? "Enter your PIN each time you open Administration." : "Choose a 4–12 digit PIN to protect the settings page."}</p>{pinSecurity?.failedAttempts.length ? <div className="settings-pin-alert"><AlertTriangle size={16} /><span><strong>{pinSecurity.failedAttempts.length} unsuccessful settings attempt{pinSecurity.failedAttempts.length === 1 ? "" : "s"} recorded.</strong>{pinSecurity.failedAttempts.slice(-3).reverse().map((attempt, index) => <small key={`${attempt.createdAt}-${index}`}>{attempt.device} · {formatStamp(attempt.createdAt)}</small>)}</span></div> : null}<form className="settings-pin-form" onSubmit={submitSettingsPin}><label className="form-field"><span>{pinSecurity?.pinConfigured ? "Settings PIN" : "New PIN"}</span><input name="pin" type="password" inputMode="numeric" pattern="[0-9]{4,12}" minLength={4} maxLength={12} required autoComplete="off" /></label>{!pinSecurity?.pinConfigured && <label className="form-field"><span>Confirm PIN</span><input name="confirmPin" type="password" inputMode="numeric" pattern="[0-9]{4,12}" minLength={4} maxLength={12} required autoComplete="off" /></label>}{pinError && <p className="field-error" role="alert">{pinError}</p>}<button className="button button-primary full-button" disabled={pinBusy || !pinSecurity}>{pinBusy ? "Checking…" : pinSecurity?.pinConfigured ? "Unlock settings" : "Save PIN and open settings"}</button></form></section>;
   return <><PageIntro title="Workspace settings" detail="Organization controls and current connection status." />
     {pinSecurity?.failedAttempts.length ? <div className="settings-pin-alert settings-pin-alert-inline"><AlertTriangle size={16} /><span><strong>Unsuccessful settings access was recorded.</strong>{pinSecurity.failedAttempts.slice(-3).reverse().map((attempt, index) => <small key={`${attempt.createdAt}-${index}`}>{attempt.device} · {formatStamp(attempt.createdAt)}</small>)}</span></div> : null}
@@ -1784,21 +1782,74 @@ function SettingsPage({ data, context, openModal, refreshKey }: { data: AppData;
     {changingPin && <form className="panel settings-pin-change" onSubmit={updateSettingsPin}><Field label="Current PIN" name="currentPin" type="password" required minLength={4} /><div className="form-grid"><Field label="New PIN" name="newPin" type="password" required minLength={4} /><Field label="Confirm new PIN" name="confirmPin" type="password" required minLength={4} /></div>{pinError && <p className="field-error" role="alert">{pinError}</p>}<button className="button button-primary button-small" disabled={pinBusy}>Save PIN</button></form>}
     <div className="settings-grid"><section className="panel settings-panel"><div className="panel-heading"><div><span className="eyebrow">ORGANIZATION</span><h3>Imam Ali Center</h3></div><span className="settings-logo" aria-label="IAC logo"><BrandMark /></span></div><div className="settings-row"><span>Organization name</span><strong>Imam Ali Center (IAC)</strong></div><div className="settings-row"><span>Logo</span><strong className="settings-logo-label">IAC Logo</strong></div><div className="settings-row"><span>Event timezone</span><strong>{Intl.DateTimeFormat().resolvedOptions().timeZone}</strong></div><div className="settings-row"><span>Application mode</span><StatusPill tone={context.mode === "demo" ? "warning" : "success"}>{context.mode === "demo" ? "Local account storage" : "Supabase + RLS"}</StatusPill></div><div className="settings-note">Event dates use the local timezone. In connected mode, checklist access and database reads are restricted by Supabase policies.</div></section>
       <section className="panel settings-panel"><div className="panel-heading"><div><span className="eyebrow">ACCESS MODEL</span><h3>Role permissions</h3></div><ShieldCheck size={18} /></div><div className="permission-list">{Object.entries(roleDescriptions).map(([role, detail]) => <div className="permission-row" key={role}><span className="role-chip">{role}</span><p>{detail}</p></div>)}</div></section></div>
-    {canManageWorkspace && <><div className="section-divider-title"><span>ADMINISTRATION</span><small>Accounts and access</small></div><TeamPage data={data} user={context.user} context={context} openModal={openModal} refreshKey={refreshKey} /></>}
+    {isAdministrator && context.mode === "supabase" && data.roleCatalog && <><div className="section-divider-title"><span>ROLE MANAGEMENT</span><small>Update the choices available across the workspace</small></div><RoleCatalogManager data={data} doAction={doAction} /></>}
+    {canManageWorkspace && <><div className="section-divider-title"><span>ADMINISTRATION</span><small>Accounts and access</small></div><TeamPage data={data} user={context.user} context={context} openModal={openModal} doAction={doAction} refreshKey={refreshKey} /></>}
     {canManageWorkspace && <><div className="section-divider-title"><span>Recent audit history</span><small>{data.audit.length} records</small></div>{data.audit.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>TIME</th><th>USER</th><th>ACTION</th><th>RECORD</th></tr></thead><tbody>{data.audit.slice(0, 20).map((entry) => <tr key={entry.id}><td>{formatStamp(entry.createdAt)}</td><td>{data.profiles.find((item) => item.id === entry.actorId)?.fullName ?? "System user"}</td><td>{entry.action}</td><td>{entry.target}</td></tr>)}</tbody></table></div> : <div className="subtle-empty">Activity is recorded here when changes are made.</div>}</>}
     <div className="sop-notice settings-notice"><Settings2 size={17} /><span>{data.events.length} event records · {data.profiles.length} visible team profiles · {data.assets.length} equipment records. Additional configuration areas are introduced in later releases.</span></div>
   </>;
 }
 
+function RoleCatalogManager({ data, doAction }: { data: AppData; doAction: (action: string, payload?: Record<string, unknown>) => Promise<void> }) {
+  const productionRoles = data.roleCatalog?.production ?? [];
+  const appRoles = data.roleCatalog?.access ?? [];
+  const save = (action: string, id?: string) => (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const payload: Record<string, unknown> = {
+      name: String(fields.get("name") ?? "").trim(),
+      description: String(fields.get("description") ?? "").trim(),
+      active: fields.get("active") === "on",
+    };
+    if (id) payload.id = id;
+    if (action === "save_app_access_role") payload.templateRole = String(fields.get("templateRole") ?? "Videographer");
+    void doAction(action, payload);
+    if (!id) event.currentTarget.reset();
+  };
+  const productionAssignmentCount = (name: string) => data.profiles.filter((profile) => (profile.jobTitle ?? "").split(/\s*[·,;]\s*/).includes(name)).length;
+  return <div className="role-catalog-grid">
+    <section className="panel settings-panel role-catalog-panel">
+      <div className="panel-heading"><div><span className="eyebrow">TEAM JOBS</span><h3>Production roles</h3></div><Users size={18} /></div>
+      <p className="role-catalog-intro">These labels appear when you add or edit a team member. Paused roles stay on existing accounts and event history, but are hidden from new selections.</p>
+      <div className="role-catalog-list">{productionRoles.map((role) => <form key={role.id} className="role-definition-form" onSubmit={save("save_production_role", role.id)}>
+        <input type="hidden" name="id" value={role.id} />
+        <label className="form-field"><span>Role name</span><input name="name" defaultValue={role.name} required maxLength={80} /></label>
+        <label className="form-field"><span>Description</span><textarea name="description" defaultValue={role.description} maxLength={600} rows={2} /></label>
+        <div className="role-definition-actions"><label className="checkbox-field"><input name="active" type="checkbox" defaultChecked={role.active} /><span>{role.active ? "Available" : "Paused"}</span></label><span className="role-assigned-count">{productionAssignmentCount(role.name)} team member{productionAssignmentCount(role.name) === 1 ? "" : "s"}</span><button className="button button-small button-quiet" type="submit">Save role</button>{role.active && <button className="button button-small button-danger-quiet" type="button" onClick={() => void doAction("save_production_role", { id: role.id, name: role.name, description: role.description, active: false })}>Remove from choices</button>}</div>
+      </form>)}</div>
+      <form className="role-definition-form role-definition-new" onSubmit={save("save_production_role")}>
+        <strong>Add a production role</strong><label className="form-field"><span>Role name</span><input name="name" required maxLength={80} placeholder="e.g. Livestream Producer" /></label>
+        <label className="form-field"><span>Description</span><textarea name="description" maxLength={600} rows={2} placeholder="What this team role handles" /></label>
+        <label className="checkbox-field"><input name="active" type="checkbox" defaultChecked /><span>Available for new team members</span></label><button className="button button-primary button-small" type="submit"><Plus size={14} />Add production role</button>
+      </form>
+    </section>
+    <section className="panel settings-panel role-catalog-panel">
+      <div className="panel-heading"><div><span className="eyebrow">APP ACCESS</span><h3>Custom app roles</h3></div><ShieldCheck size={18} /></div>
+      <p className="role-catalog-intro">Create a named app role from a built-in permission preset. Administrator and Director access are protected and cannot be copied.</p>
+      <div className="role-catalog-list">{appRoles.map((role) => <form key={role.id} className="role-definition-form" onSubmit={save("save_app_access_role", role.id)}>
+        <input type="hidden" name="id" value={role.id} />
+        <label className="form-field"><span>Role name</span><input name="name" defaultValue={role.name} required maxLength={80} /></label>
+        <label className="form-field"><span>Permission preset</span><select name="templateRole" defaultValue={role.templateRole} disabled={data.profiles.some((profile) => profile.customAccessRoles?.includes(role.id))}>{accessRoles.filter((item) => item !== "Administrator" && item !== "Director").map((item) => <option key={item} value={item}>{item}</option>)}</select>{data.profiles.some((profile) => profile.customAccessRoles?.includes(role.id)) && <small>Reassign its members before changing this preset.</small>}</label>
+        <label className="form-field"><span>Description</span><textarea name="description" defaultValue={role.description} maxLength={600} rows={2} /></label>
+        <div className="role-definition-actions"><label className="checkbox-field"><input name="active" type="checkbox" defaultChecked={role.active} /><span>{role.active ? "Available" : "Paused"}</span></label><span className="role-assigned-count">{data.profiles.filter((profile) => profile.customAccessRoles?.includes(role.id)).length} account{data.profiles.filter((profile) => profile.customAccessRoles?.includes(role.id)).length === 1 ? "" : "s"}</span><button className="button button-small button-quiet" type="submit">Save role</button>{role.active && <button className="button button-small button-danger-quiet" type="button" onClick={() => void doAction("save_app_access_role", { id: role.id, name: role.name, templateRole: role.templateRole, description: role.description, active: false })}>Remove from choices</button>}</div>
+      </form>)}</div>
+      <form className="role-definition-form role-definition-new" onSubmit={save("save_app_access_role")}>
+        <strong>Add a custom app role</strong><label className="form-field"><span>Role name</span><input name="name" required maxLength={80} placeholder="e.g. Livestream Producer" /></label>
+        <label className="form-field"><span>Permission preset</span><select name="templateRole" defaultValue="Videographer">{accessRoles.filter((item) => item !== "Administrator" && item !== "Director").map((item) => <option key={item} value={item}>{item}</option>)}</select></label>
+        <label className="form-field"><span>Description</span><textarea name="description" maxLength={600} rows={2} placeholder="What this app role can access" /></label>
+        <label className="checkbox-field"><input name="active" type="checkbox" defaultChecked /><span>Available for new team members</span></label><button className="button button-primary button-small" type="submit"><Plus size={14} />Add app role</button>
+      </form>
+    </section>
+  </div>;
+}
+
 function Modal({ state, data, user, context, onClose, openModal, onSubmit, run, onDeleteAsset }: { state: Exclude<ModalState, null>; data: AppData; user: Profile; context: SessionContext; onClose: () => void; openModal: (state: ModalState) => void; onSubmit: (action: string) => (event: FormEvent<HTMLFormElement>) => void; run: (action: string, payload?: Record<string, unknown>) => Promise<void>; onDeleteAsset: (assetId: string) => Promise<boolean> }) {
   const member = state.member;
   const event = data.events.find((item) => item.id === state.id);
-  const eventAssignment = event && data.assignments.find((assignment) => assignment.eventId === event.id && assignment.userId === user.id);
-  const eventCrew = event ? data.assignments.filter((assignment) => assignment.eventId === event.id) : [];
-  const eventChecklistItems = event ? data.checklistItems.filter((item) => item.eventId === event.id) : [];
-  const eventIncidents = event ? data.incidents.filter((item) => item.eventId === event.id) : [];
-  const eventTimeline = event ? [...(data.eventActivity ?? []).filter((item) => item.eventId === event.id)].sort((a, b) => a.occurredAt.localeCompare(b.occurredAt)) : [];
-  
+  const eventCrew = event ? eventAttendanceRoster(data, event.id) : [];
+  const eventAttendance = eventCrew.find((person) => person.userId === user.id);
+  const eventReportChecklist = event ? data.checklistItems.filter((item) => item.eventId === event.id) : [];
+  const eventReportIncidents = event ? data.incidents.filter((item) => item.eventId === event.id) : [];
+  const eventReportActivity = event ? (data.eventActivity ?? []).filter((item) => item.eventId === event.id && (!event.startedAt || Date.parse(item.createdAt) >= Date.parse(event.startedAt)) && (!event.endedAt || Date.parse(item.createdAt) <= Date.parse(event.endedAt))).sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : [];
   const asset = data.assets.find((item) => item.id === state.id);
   const assetActiveLoans = data.loans.filter((item) => item.assetId === asset?.id && !item.returnAt);
   const assetAvailableQuantity = asset?.condition === "Good" && ["Available", "Checked out"].includes(asset.status) ? Math.max(0, (asset.quantity ?? 1) - assetActiveLoans.reduce((sum, item) => sum + (item.quantity ?? 1), 0)) : 0;
@@ -1809,14 +1860,15 @@ function Modal({ state, data, user, context, onClose, openModal, onSubmit, run, 
   const checklistEvent = data.events.find((item) => item.id === checklistItem?.eventId);
   const checklistPerson = data.profiles.find((item) => item.id === checklistItem?.userId);
   const sop = data.sops.find((item) => item.id === state.id);
+  const calendarProgram = data.calendarPrograms?.find((item) => item.id === state.id);
   const loan = data.loans.find((item) => item.id === state.id);
   const loanAsset = loan && data.assets.find((item) => item.id === loan.assetId);
   const loanBorrower = loan && data.profiles.find((item) => item.id === loan.borrowerId);
   const actorIsAdministrator = hasAccessRole(context.user.accessRoles, context.user.role, "Administrator");
   const title: Record<string, string> = {
-     "create-event": "Create an event", "edit-event": "Edit event", "create-asset": "Add equipment asset", "edit-asset": "Edit equipment asset", "checkout-equipment": "Log equipment handoff", "report-incident": "Report an issue", "edit-incident": "Edit incident record", "flag-check": "Report a failed check", "resolve-incident": "Record incident resolution", "complete-own-incident": "Complete incident job", "manage-categories": `Manage ${state.id ?? "record"} categories`, "create-sop": "Create an SOP", "edit-sop": `Edit ${sop?.title ?? "SOP"}`, "edit-sop-audience": `Choose who can see ${sop?.title ?? "this SOP"}`, "read-sop": sop?.title ?? "Procedure", "publish-sop": "Publish reviewed procedure", "return-equipment": "Inspect and return equipment", "show-event": event?.title ?? "Event details", "event-report": `Program report · ${event?.title ?? "Event"}`,
+    "create-event": "Create an event", "edit-event": "Edit event", "create-asset": "Add equipment asset", "edit-asset": "Edit equipment asset", "checkout-equipment": "Log equipment handoff", "report-incident": "Report an issue", "edit-incident": "Edit incident record", "flag-check": "Report a failed check", "resolve-incident": "Record incident resolution", "complete-own-incident": "Complete incident job", "manage-categories": `Manage ${state.id ?? "record"} categories`, "create-sop": "Create an SOP draft", "edit-sop": `Edit ${sop?.title ?? "SOP"}`, "edit-sop-audience": `Choose who can see ${sop?.title ?? "this SOP"}`, "read-sop": sop?.title ?? "Procedure", "publish-sop": "Publish reviewed procedure", "return-equipment": "Inspect and return equipment", "show-event": event?.title ?? "Event details", "show-asset": asset?.name ?? "Equipment details", "show-calendar-program": calendarProgram?.title ?? "Mini program", "create-calendar-program": "Add calendar-only program", "edit-calendar-program": "Edit calendar-only program",
     profile: "My profile", "create-checklist-item": "Add an item to a member’s checklist", "edit-checklist-item": "Edit checklist item", "delete-checklist-item": "Remove checklist item", "create-checklist-template": "Create checklist template", "edit-checklist-template": `Edit ${checklistTemplate?.name ?? "checklist template"}`, "quick-assign-checklist": `Send ${checklistTemplate?.name ?? "checklist template"}`, "create-equipment-template": "Create equipment template", "edit-equipment-template": `Edit ${equipmentTemplate?.name ?? "equipment template"}`, "quick-assign-equipment": `Assign ${equipmentTemplate?.name ?? "equipment template"}`,
-    "invite-member": "Add a team account", "edit-member": `Edit ${member?.fullName ?? "team member"}`, "edit-member-roles": `Edit app access roles · ${member?.fullName ?? "team member"}`, "set-member-password": `Set password for ${member?.fullName ?? "team member"}`, "credential-reveal": "Temporary sign-in details",
+    "invite-member": "Add a team account", "edit-member-roles": "Manage team member app roles", "event-report": "Program full report", "edit-member": `Edit ${member?.fullName ?? "team member"}`, "set-member-password": `Set password for ${member?.fullName ?? "team member"}`, "credential-reveal": "Temporary sign-in details",
   };
   const people = data.profiles.filter((item) => item.active !== false);
   const borrowers = people;
@@ -1829,7 +1881,8 @@ function Modal({ state, data, user, context, onClose, openModal, onSubmit, run, 
   const categoryKind = state.id as keyof NonNullable<AppData["categories"]>;
   const categoryOptions = categoryKind === "checklists" ? phaseOptions(data) : data.categories?.[categoryKind] ?? categoryDefaults[categoryKind] ?? [];
   const fixedChecklistPhases = categoryKind === "checklists";
-   return <div className={`modal-backdrop ${state.type === "event-report" ? "event-report-backdrop" : ""}`} onMouseDown={(event) => { if (event.currentTarget === event.target) onClose(); }}><section className={`modal-dialog ${state.type === "read-sop" ? "modal-sop-reading" : ""} ${state.type === "event-report" ? "modal-event-report" : ""}`} role="dialog" aria-modal="true" aria-labelledby="modal-title"><div className="modal-head"><div><span className="eyebrow">IAC MEDIA OPERATIONS</span><h2 id="modal-title">{title[state.type] ?? "Details"}</h2></div><button className="icon-button" onClick={onClose} aria-label="Close dialog"><X size={19} /></button></div>
+  const fullScreen = state.type === "read-sop" || state.type === "show-asset" || state.type === "event-report";
+  return <div className={`modal-backdrop ${fullScreen ? "modal-backdrop-fullscreen" : ""}`} onMouseDown={(event) => { if (event.currentTarget === event.target) onClose(); }}><section className={`modal-dialog ${fullScreen ? "modal-dialog-fullscreen" : ""}`} role="dialog" aria-modal="true" aria-labelledby="modal-title"><div className="modal-head"><div><span className="eyebrow">IAC MEDIA OPERATIONS</span><h2 id="modal-title">{title[state.type] ?? "Details"}</h2></div><button className="icon-button" onClick={onClose} aria-label="Close dialog"><X size={19} /></button></div>
     {state.type === "profile" && <div className="profile-modal-content"><div className="profile-identity"><ProfileAvatar name={user.fullName} src={user.avatarUrl} className="avatar profile-dialog-avatar" /><span><strong>{user.fullName}</strong><small>{user.role} · {user.email || "Local account"}</small></span></div><form onSubmit={onSubmit("profile_update")} className="modal-form profile-modal-form"><Field label="Username" name="username" required defaultValue={user.username ?? ""} /><ProfilePhotoField name="avatarUrl" personName={user.fullName} initialValue={user.avatarUrl} /><div className="modal-help">You can update your username and profile picture here. Your name and team role are managed by the administrator.</div><ModalActions onClose={onClose} primary="Save profile" /></form><div className="profile-password-heading"><strong>Change password</strong><small>Your current password is never shown to the administrator or stored as readable text.</small></div><form onSubmit={onSubmit("profile_change_password")} className="modal-form profile-modal-form"><Field label="Current password" name="currentPassword" type="password" autoComplete="current-password" required /><div className="form-grid"><Field label="New password" name="newPassword" type="password" autoComplete="new-password" required minLength={4} /><Field label="Confirm new password" name="confirmPassword" type="password" autoComplete="new-password" required minLength={4} /></div><div className="modal-help">Use at least 4 characters. If you do not know your current password, ask the administrator to set a replacement first.</div><ModalActions onClose={onClose} primary="Change password" /></form></div>}
     {state.type === "manage-categories" && <div className="modal-form">{!fixedChecklistPhases && <form onSubmit={onSubmit("add_category")}><input type="hidden" name="categoryType" value={state.id ?? ""} /><Field label="Add a category" name="category" required minLength={2} placeholder="Category name" /><ModalActions onClose={onClose} primary="Add category" /></form>}{fixedChecklistPhases && <div className="modal-help">The five program phases are fixed. Use the arrows to choose their order.</div>}<div className="category-admin-list">{categoryOptions.map((category, index) => <div className="category-admin-row" key={category}><span>{category}</span><div className="category-admin-actions"><button className="icon-button" type="button" title="Move up" aria-label={`Move ${category} up`} disabled={index === 0} onClick={() => void run("reorder_categories", { categoryType: state.id, categories: categoryOptions.map((item, itemIndex) => itemIndex === index ? categoryOptions[index - 1] : itemIndex === index - 1 ? category : item) })}><ChevronDown className="category-move-up" size={14} /></button><button className="icon-button" type="button" title="Move down" aria-label={`Move ${category} down`} disabled={index === categoryOptions.length - 1} onClick={() => void run("reorder_categories", { categoryType: state.id, categories: categoryOptions.map((item, itemIndex) => itemIndex === index ? categoryOptions[index + 1] : itemIndex === index + 1 ? category : item) })}><ChevronDown size={14} /></button>{!fixedChecklistPhases && <form onSubmit={onSubmit("delete_category")}><input type="hidden" name="categoryType" value={state.id ?? ""} /><input type="hidden" name="category" value={category} /><button className="button button-small button-quiet" type="submit" title="Remove category" aria-label={`Remove ${category}`}><Trash2 size={14} />Remove</button></form>}</div></div>)}</div>{!fixedChecklistPhases && <div className="modal-help">Use the arrows to set the order. Removing a category keeps existing records unchanged; it only removes the option for new records.</div>}<div className="modal-actions"><button type="button" className="button button-quiet" onClick={onClose}>Done</button></div></div>}
     {state.type === "create-checklist-template" && <form onSubmit={onSubmit("create_checklist_template")} className="modal-form"><div className="form-grid"><Field label="Template name" name="name" required minLength={2} placeholder="e.g. Standard camera setup" /><Field label="Checklist stage" name="category" as="select" options={phaseOptions(data).map((item) => ({ value: item, label: item }))} defaultValue={phaseOptions(data)[0]} /></div><ChecklistTaskListEditor name="tasks" initialItems={[]} /><div className="modal-help">Saving a template does not assign it. Each quick assignment creates separate tasks for one person and one event.</div><ModalActions onClose={onClose} primary="Save template" /></form>}
@@ -1841,26 +1894,29 @@ function Modal({ state, data, user, context, onClose, openModal, onSubmit, run, 
     {state.type === "create-checklist-item" && <form onSubmit={onSubmit("create_checklist_item")} className="modal-form"><div className="form-grid"><Field label="Team member" name="userId" as="select" required options={people.map((item) => ({ value: item.id, label: `${item.fullName} · ${item.jobTitle || item.role}` }))} /><Field label="Event" name="eventId" as="select" required options={eventOptions.map((item) => ({ value: item.id, label: `${item.title} · ${displayDate(item.date)}` }))} /></div><Field label="Program phase" name="programPhase" as="select" required options={phaseOptions(data).map((phase) => ({ value: phase, label: phase }))} defaultValue={normalizeChecklistProgramPhase(eventOptions[0]?.programPhase) ?? phaseOptions(data)[0]} /><Field label="Checklist item" name="label" required minLength={2} placeholder="e.g. Confirm camera feed and framing" /><CheckboxField name="required" label="Required before the event" checked /><div className="modal-help">This checklist item appears only to the selected member and the administrator.</div><ModalActions onClose={onClose} primary="Add checklist item" /></form>}
     {state.type === "edit-checklist-item" && checklistItem && <form onSubmit={onSubmit("update_checklist_item")} className="modal-form"><input type="hidden" name="itemId" value={checklistItem.id} /><div className="context-callout"><ClipboardCheck size={17} /><span><strong>{checklistPerson?.fullName ?? "Team member"}</strong><small>{checklistPerson?.jobTitle ?? checklistPerson?.role ?? "Production role"} · {checklistEvent?.title ?? "Event"}</small></span></div><Field label="Checklist item" name="label" required minLength={2} defaultValue={checklistItem.label} /><Field label="Program phase" name="programPhase" as="select" required options={phaseOptions(data).map((phase) => ({ value: phase, label: phase }))} defaultValue={checklistItem.programPhase ?? phaseOptions(data)[0]} /><CheckboxField name="required" label="Required before the event" checked={checklistItem.required} /><div className="modal-help">Editing the wording or requirement keeps the current completion status. Required incomplete tasks turn urgent when the event moves to a later phase.</div><ModalActions onClose={onClose} primary="Save checklist item" /></form>}
     {state.type === "delete-checklist-item" && checklistItem && <form onSubmit={onSubmit("delete_checklist_item")} className="modal-form"><input type="hidden" name="itemId" value={checklistItem.id} /><div className="context-callout danger-callout"><Trash2 size={17} /><span><strong>{checklistItem.label}</strong><small>{checklistPerson?.fullName ?? "Assigned member"} · {checklistEvent?.title ?? "Event"}</small></span></div><p className="review-copy">This removes the item from the assigned member’s checklist.</p><ModalActions onClose={onClose} primary="Remove checklist item" /></form>}
-    {state.type === "invite-member" && <form onSubmit={onSubmit("team_invite")} className="modal-form"><label className="form-field"><span>Start with one of the team positions you gave me</span><select name="teamPreset" defaultValue="" onChange={(event) => { const preset = teamInvitePresets.find((item) => item.id === event.currentTarget.value); const form = event.currentTarget.form; if (!preset || !form) return; (form.elements.namedItem("fullName") as HTMLInputElement).value = preset.fullName; (form.elements.namedItem("username") as HTMLInputElement).value = preset.username; for (const input of form.querySelectorAll<HTMLInputElement>(`input[name="productionRoles"]`)) input.checked = preset.productionRoles.includes(input.value); for (const input of form.querySelectorAll<HTMLInputElement>(`input[name="accessRoles"]`)) input.checked = preset.accessRoles.includes(input.value as AppRole); }}><option value="">Choose a person or enter details below</option>{teamInvitePresets.filter((preset) => actorIsAdministrator || preset.id !== "jaafar").map((preset) => <option value={preset.id} key={preset.id}>{preset.fullName} · {preset.productionRoles.join(" · ")}</option>)}</select></label><div className="form-grid"><Field label="Full name" name="fullName" required placeholder="Team member name" /><Field label="Username" name="username" required placeholder="first.last" />{context.mode === "supabase" && <Field label="Sign-in email" name="email" type="email" required placeholder="name@example.org" />}</div><div className="form-grid"><ProductionRoleFields selected={["Videography"]} /><AccessRoleFields selected={["Videographer"]} includeAdministrator={actorIsAdministrator} /></div><ProfilePhotoField name="avatarUrl" personName="New team member" /><div className="modal-help">{context.mode === "demo" ? "A temporary password is generated and shown once after saving. Share it privately; the admin can reset it any time." : "The person receives a secure password setup email. The administrator can reset their password later."}</div><ModalActions onClose={onClose} primary={context.mode === "demo" ? "Create account" : "Send invitation"} /></form>}
-     {state.type === "edit-member-roles" && member && <form onSubmit={onSubmit("team_update_roles")} className="modal-form"><input type="hidden" name="memberId" value={member.id} /><p>Choose the app permissions for this account. The account login itself stays unchanged.</p><AccessRoleFields selected={member.accessRoles ?? [member.role]} includeAdministrator={actorIsAdministrator} /><div className="modal-help">Directors can manage non-administrator roles. Only an administrator can grant or remove Administrator access.</div><ModalActions onClose={onClose} primary="Save access roles" /></form>}
-     {state.type === "invite-member" && <form onSubmit={onSubmit("team_invite")} className="modal-form"><label className="form-field"><span>Start with one of the team positions you gave me</span><select name="teamPreset" defaultValue="" onChange={(event) => { const preset = teamInvitePresets.find((item) => item.id === event.currentTarget.value); const form = event.currentTarget.form; if (!preset || !form) return; (form.elements.namedItem("fullName") as HTMLInputElement).value = preset.fullName; (form.elements.namedItem("username") as HTMLInputElement).value = preset.username; for (const input of form.querySelectorAll<HTMLInputElement>(`input[name="productionRoles"]`)) input.checked = preset.productionRoles.includes(input.value); for (const input of form.querySelectorAll<HTMLInputElement>(`input[name="accessRoles"]`)) input.checked = preset.accessRoles.includes(input.value as AppRole); }}><option value="">Choose a person or enter details below</option>{teamInvitePresets.filter((preset) => actorIsAdministrator || preset.id !== "jaafar").map((preset) => <option value={preset.id} key={preset.id}>{preset.fullName} · {preset.productionRoles.join(" · ")}</option>)}</select></label><div className="form-grid"><Field label="Full name" name="fullName" required placeholder="Team member name" /><Field label="Username" name="username" required placeholder="first.last" />{context.mode === "supabase" && <Field label="Sign-in email" name="email" type="email" required placeholder="name@example.org" />}</div><div className="form-grid"><ProductionRoleFields selected={["Videography"]} /><AccessRoleFields selected={["Videographer"]} includeAdministrator={actorIsAdministrator} /></div><ProfilePhotoField name="avatarUrl" personName="New team member" /><div className="modal-help">{context.mode === "demo" ? "A temporary password is generated and shown once after saving. Share it privately; the admin can reset it any time." : "The person receives a secure password setup email. The administrator can reset their password later."}</div><ModalActions onClose={onClose} primary={context.mode === "demo" ? "Create account" : "Send invitation"} /></form>}
-    {state.type === "edit-member" && member && <form onSubmit={onSubmit("team_update_member")} className="modal-form"><input type="hidden" name="memberId" value={member.id} /><div className="form-grid"><Field label="Full name" name="fullName" required defaultValue={member.fullName} /><Field label="Username" name="username" required defaultValue={member.username} />{context.mode === "supabase" && <Field label="Sign-in email" name="email" type="email" required defaultValue={member.email} />}</div><div className="form-grid"><ProductionRoleFields selected={selectedProductionRoles(member.jobTitle)} /><AccessRoleFields selected={member.accessRoles ?? [member.role]} includeAdministrator={actorIsAdministrator} /></div><ProfilePhotoField name="avatarUrl" personName={member.fullName} initialValue={member.avatarUrl} /><CheckboxField name="active" label="Account is active" checked={member.active} /><div className="modal-help">Select every production role this person handles. App access permissions remain separate.</div><div className="modal-help">Only administrators can change administrator accounts or grant administrator access. Directors can manage the other team accounts.</div><ModalActions onClose={onClose} primary="Save account" /></form>}
-    {state.type === "set-member-password" && member && <form onSubmit={onSubmit("team_set_password")} className="modal-form"><input type="hidden" name="memberId" value={member.id} /><PasswordField label="New password" name="password" autoComplete="new-password" minLength={4} /><PasswordField label="Confirm new password" name="confirmPassword" autoComplete="new-password" minLength={4} /><div className="modal-help">Use at least 4 characters. The password is stored as a secure hash and cannot be viewed later. Share the new password privately; the member can change it from their profile after signing in.</div><ModalActions onClose={onClose} primary="Set password" /></form>}
+    {state.type === "edit-member-roles" && member && <form onSubmit={onSubmit("update_member_roles")} className="modal-form"><input type="hidden" name="memberId" value={member.id} /><AccessRoleFields selected={member.accessRoles ?? [member.role]} includeAdministrator={actorIsAdministrator} /><CustomAccessRoleFields roles={data.roleCatalog?.access} selected={member.customAccessRoles} /><div className="modal-help">Changes apply immediately to the account app permissions. Password and sign-in settings are unchanged.</div><ModalActions onClose={onClose} primary="Save app roles" /></form>}
+    {state.type === "invite-member" && <form onSubmit={onSubmit("team_invite")} className="modal-form"><label className="form-field"><span>Start with one of the team positions you gave me</span><select name="teamPreset" defaultValue="" onChange={(event) => { const preset = teamInvitePresets.find((item) => item.id === event.currentTarget.value); const form = event.currentTarget.form; if (!preset || !form) return; (form.elements.namedItem("fullName") as HTMLInputElement).value = preset.fullName; (form.elements.namedItem("username") as HTMLInputElement).value = preset.username; for (const input of form.querySelectorAll<HTMLInputElement>(`input[name="productionRoles"]`)) input.checked = preset.productionRoles.includes(input.value); for (const input of form.querySelectorAll<HTMLInputElement>(`input[name="accessRoles"]`)) input.checked = preset.accessRoles.includes(input.value as AppRole); }}><option value="">Choose a person or enter details below</option>{teamInvitePresets.filter((preset) => actorIsAdministrator || preset.id !== "jaafar").map((preset) => <option value={preset.id} key={preset.id}>{preset.fullName} · {preset.productionRoles.join(" · ")}</option>)}</select></label><div className="form-grid"><Field label="Full name" name="fullName" required placeholder="Team member name" /><Field label="Username" name="username" required placeholder="first.last" />{context.mode === "supabase" && <Field label="Sign-in email" name="email" type="email" required placeholder="name@example.org" />}</div><div className="form-grid"><ProductionRoleFields selected={["Videography"]} roles={data.roleCatalog?.production} /><AccessRoleFields selected={["Videographer"]} includeAdministrator={actorIsAdministrator} /><CustomAccessRoleFields roles={data.roleCatalog?.access} /></div><ProfilePhotoField name="avatarUrl" personName="New team member" /><div className="modal-help">{context.mode === "demo" ? "A temporary password is generated and shown once after saving. Share it privately; the admin can reset it any time." : "The person receives a secure password setup email. The administrator can reset their password later."}</div><ModalActions onClose={onClose} primary={context.mode === "demo" ? "Create account" : "Send invitation"} /></form>}
+    {state.type === "edit-member" && member && <form onSubmit={onSubmit("team_update_member")} className="modal-form"><input type="hidden" name="memberId" value={member.id} /><div className="form-grid"><Field label="Full name" name="fullName" required defaultValue={member.fullName} /><Field label="Username" name="username" required defaultValue={member.username} />{context.mode === "supabase" && <Field label="Sign-in email" name="email" type="email" required defaultValue={member.email} />}</div><div className="form-grid"><ProductionRoleFields selected={selectedProductionRoles(member.jobTitle)} roles={data.roleCatalog?.production} /><AccessRoleFields selected={member.accessRoles ?? [member.role]} includeAdministrator={actorIsAdministrator} /><CustomAccessRoleFields roles={data.roleCatalog?.access} selected={member.customAccessRoles} /></div><ProfilePhotoField name="avatarUrl" personName={member.fullName} initialValue={member.avatarUrl} /><CheckboxField name="active" label="Account is active" checked={member.active} /><div className="modal-help">Select every production role this person handles. App access permissions remain separate.</div><div className="modal-help">Only administrators can change administrator accounts or grant administrator access. Directors can manage the other team accounts.</div><ModalActions onClose={onClose} primary="Save account" /></form>}
+    {state.type === "set-member-password" && member && <form onSubmit={onSubmit("team_set_password")} className="modal-form"><input type="hidden" name="memberId" value={member.id} /><PasswordField label="New password" name="password" autoComplete="new-password" minLength={4} /><PasswordField label="Confirm new password" name="confirmPassword" autoComplete="new-password" minLength={4} /><div className="modal-help">Use at least 4 characters. The password is stored as a secure hash and cannot be viewed later. Share the new password privately; setting it also activates any pending invitation.</div><ModalActions onClose={onClose} primary="Set password" /></form>}
     {state.type === "credential-reveal" && <div className="modal-form credential-reveal"><div className="modal-help">This temporary password is shown only now. Save it and give it to the account owner privately. The administrator can set a replacement any time.</div><label className="form-field"><span>Username</span><input readOnly value={state.username ?? ""} /></label><label className="form-field"><span>Temporary password</span><input readOnly value={state.secret ?? ""} /></label><button type="button" className="button button-primary full-button" onClick={(event) => { void navigator.clipboard.writeText(`Username: ${state.username ?? ""}\nTemporary password: ${state.secret ?? ""}`); event.currentTarget.textContent = "Copied login details"; }}>Copy login details</button><div className="modal-actions"><button type="button" className="button button-quiet" onClick={onClose}>Done</button></div></div>}
     {(state.type === "create-event" || state.type === "edit-event") && <form onSubmit={onSubmit(state.type === "create-event" ? "create_event" : "update_event")} className="modal-form">{event && <input type="hidden" name="eventId" value={event.id} />}<div className="form-grid"><Field label="Event title" name="title" required placeholder="e.g. Friday Community Program" defaultValue={event?.title} /><Field label="Category" name="category" as="select" required options={data.categories?.events?.length ? data.categories.events : categoryDefaults.events} defaultValue={event?.category ?? "General"} /><Field label="Date" name="date" type="date" required defaultValue={event?.date} /><Field label="Venue" name="venue" required placeholder="Room or hall" defaultValue={event?.venue ?? "To be confirmed"} /><Field label="Start time" name="startTime" type="time" defaultValue={event?.startTime} /><Field label="End time" name="endTime" type="time" defaultValue={event?.endTime} /><Field label="Setup / arrival time" name="setupTime" type="time" defaultValue={event?.setupTime} /><Field label="Event lead" name="leadId" as="select" options={[{ value: "none", label: "Unassigned" }, ...people.map((item) => ({ value: item.id, label: `${item.fullName} · ${item.jobTitle || item.role}` }))]} defaultValue={event ? event.leadId || "none" : user.id} /></div><CrewAssignmentFields profiles={people} selectedIds={event ? data.assignments.filter((item) => item.eventId === event.id).map((item) => item.userId) : people.map((item) => item.id)} /><Field label="Description" name="description" as="textarea" placeholder="Production overview and event purpose" defaultValue={event?.description} /><div className="checkbox-row"><CheckboxField name="livestream" label="Livestream required" checked={event?.livestream ?? false} /><CheckboxField name="recording" label="Recording required" checked={event?.recording ?? false} /><CheckboxField name="photography" label="Photography required" checked={event?.photography ?? false} /></div>{event && <div className="modal-help">Current coverage: {[event.livestream && "Livestream", event.recording && "Recording", event.photography && "Photography"].filter(Boolean).join(" · ") || "Standard"}. Recheck these options if updating the event.</div>}<Field label="Public event information" name="publicInfo" as="textarea" placeholder="Information appropriate for event attendees" defaultValue={event?.publicInfo} /><Field label="Private production notes" name="privateNotes" as="textarea" placeholder="Internal instructions visible to authorized media staff" defaultValue={event?.privateNotes} /><ModalActions onClose={onClose} primary={event ? "Save event changes" : "Save draft event"} /></form>}
     {state.type === "create-asset" && <form onSubmit={onSubmit("create_asset")} className="modal-form"><div className="form-grid"><Field label="Asset ID" name="assetCode" required placeholder="IAC-BAT-001" /><Field label="Equipment name" name="name" required placeholder="Rechargeable batteries" /><Field label="Category" name="category" as="select" required options={data.categories?.equipment?.length ? data.categories.equipment : categoryDefaults.equipment} /><Field label="Quantity" name="quantity" type="number" required min={1} max={10000} defaultValue="1" /><Field label="Storage location" name="location" placeholder="Media Room · Shelf B" /><Field label="Manufacturer / model" name="model" /><Field label="Serial number (if applicable)" name="serial" /><Field label="Initial condition" name="condition" as="select" options={["Good", "Needs service", "Damaged"]} /></div><Field label="Notes" name="notes" as="textarea" placeholder="Record verified details only" /><div className="modal-help">Enter a single inventory record and the number of matching items you have. You can hand out part of the quantity and track how many remain.</div><ModalActions onClose={onClose} primary="Add to inventory" /></form>}{state.type === "edit-asset" && asset && <form onSubmit={onSubmit("update_asset")} className="modal-form"><input type="hidden" name="assetId" value={asset.id} /><div className="form-grid"><Field label="Asset ID" name="assetCode" required defaultValue={asset.assetCode} /><Field label="Equipment name" name="name" required defaultValue={asset.name} /><Field label="Category" name="category" as="select" required options={[...(data.categories?.equipment?.length ? data.categories.equipment : categoryDefaults.equipment), ...(asset.category && !(data.categories?.equipment ?? categoryDefaults.equipment).includes(asset.category) ? [asset.category] : [])]} defaultValue={asset.category} /><Field label="Quantity" name="quantity" type="number" required min={1} max={10000} defaultValue={String(asset.quantity ?? 1)} /><Field label="Storage location" name="location" defaultValue={asset.location} /><Field label="Manufacturer / model" name="model" defaultValue={asset.model} /><Field label="Serial number (if applicable)" name="serial" defaultValue={asset.serial} /><Field label="Condition" name="condition" as="select" required options={["Good", "Needs service", "Damaged"]} defaultValue={asset.condition} /></div><Field label="Notes" name="notes" as="textarea" defaultValue={asset.notes} /><div className="modal-help">Quantity cannot be reduced below the number of units currently borrowed. The administrator, director, or equipment manager can edit inventory.</div><div className="modal-actions asset-edit-actions"><button type="button" className="button button-quiet danger-text" onClick={async () => { if (!window.confirm(`Delete ${asset.name} (${asset.assetCode}) from the inventory? This cannot be undone.`)) return; if (await onDeleteAsset(asset.id)) onClose(); }}>Delete equipment</button><button type="button" className="button button-quiet" onClick={onClose}>Cancel</button><button type="submit" className="button button-primary">Save equipment changes<ArrowRight size={15} /></button></div></form>}
+    {state.type === "show-asset" && asset && <div className="asset-detail-page"><div className="asset-detail-hero">{asset.imageUrl ? <NextImage unoptimized src={asset.imageUrl} alt={asset.name} width={720} height={480} /> : <div className="asset-photo-placeholder"><HardDrive size={48} /><span>No equipment photo yet</span></div>}<div className="asset-detail-title"><span className="asset-code">{asset.assetCode} · {asset.category}</span><h3>{asset.name}</h3><StatusPill tone={asset.status === "Available" ? "success" : ["Under maintenance", "Damaged", "Missing"].includes(asset.status) ? "danger" : "warning"}>{asset.status}</StatusPill></div></div><div className="asset-detail-info"><div><small>LOCATION</small><strong>{asset.location || "Not recorded"}</strong></div><div><small>CONDITION</small><strong>{asset.condition}</strong></div><div><small>QUANTITY</small><strong>{asset.quantity ?? 1}</strong></div><div><small>MODEL</small><strong>{asset.model || "Not recorded"}</strong></div><div><small>SERIAL NUMBER</small><strong>{asset.serial || "Not recorded"}</strong></div><div><small>CURRENT CUSTODIAN</small><strong>{data.profiles.find((person) => person.id === asset.currentCustodianId)?.fullName ?? "Not assigned"}</strong></div><div className="asset-detail-notes"><small>NOTES</small><ExpandableText text={asset.notes || "No additional information has been recorded."} lines={5} /></div></div>{assetActiveLoans.length > 0 && <section className="asset-detail-loans"><h3>Current handoffs</h3>{assetActiveLoans.map((loan) => <p key={loan.id}>{data.profiles.find((person) => person.id === loan.borrowerId)?.fullName ?? "Team member"} · {loan.quantity ?? 1} unit(s) · issued {formatStamp(loan.issuedAt)}{loan.dueDate ? ` · due ${displayDate(loan.dueDate)}` : ""}</p>)}</section>}{data.loans.some((loan) => loan.assetId === asset.id) && <section className="asset-detail-loans"><h3>Borrowing history</h3>{[...data.loans].filter((loan) => loan.assetId === asset.id).sort((a, b) => b.issuedAt.localeCompare(a.issuedAt)).map((loan) => <p key={loan.id}>{data.profiles.find((person) => person.id === loan.borrowerId)?.fullName ?? "Team member"} · {loan.quantity ?? 1} unit(s) · issued {formatStamp(loan.issuedAt)}{loan.returnAt ? ` · returned ${formatStamp(loan.returnAt)}${loan.returnCondition ? ` · ${loan.returnCondition}` : ""}` : " · not returned"}</p>)}</section>}{hasAccessRole(user.accessRoles, user.role, "Administrator") && <AssetPhotoControl asset={asset} run={run} />}<div className="modal-actions asset-detail-actions">{can(user.accessRoles ?? user.role, "manage_equipment") && <button className="button button-quiet" onClick={() => openModal({ type: "edit-asset", id: asset.id })}>Edit equipment information</button>}<button type="button" className="button button-primary" onClick={onClose}>Done</button></div></div>}
     {state.type === "checkout-equipment" && <form onSubmit={onSubmit("issue_equipment")} className="modal-form"><div className="context-callout"><ArrowDownToLine size={17} /><span><strong>{asset?.name ?? "Equipment"}</strong><small>{asset?.assetCode} · {assetAvailableQuantity} of {asset?.quantity ?? 1} available · {asset?.location}</small></span></div><fieldset className="crew-assignment-fieldset checkout-person-picker"><legend>Tap the person borrowing this item</legend><p>The selected name will be recorded on the equipment card and handoff history.</p><div className="checkout-person-grid">{borrowers.map((person) => <label className="checkout-person-option" key={person.id}><input type="radio" name="borrowerId" value={person.id} required /><span><strong>{person.fullName}</strong><small>{person.jobTitle || person.role}</small></span></label>)}</div></fieldset><div className="form-grid"><Field label="Quantity to hand out" name="quantity" type="number" required min={1} max={assetAvailableQuantity} defaultValue="1" /><HandoffDateFields /><span className="condition-note">Condition at handoff: <strong>{asset?.condition ?? "Unknown"}</strong></span></div><Field label="Handoff notes" name="checkoutNotes" as="textarea" placeholder="Accessories or details given with the equipment" /><div className="modal-help">Tap a team member’s name, then record the handoff before giving them the equipment in person.</div><ModalActions onClose={onClose} primary="Record handoff" /></form>}
     {state.type === "report-incident" && <form onSubmit={onSubmit("report_incident")} className="modal-form"><div className="form-grid"><Field label="Event (if applicable)" name="eventId" as="select" options={[{ value: "", label: "Not event-specific" }, ...data.events.map((item) => ({ value: item.id, label: `${item.title} · ${displayDate(item.date)}` }))]} /><Field label="Equipment (if applicable)" name="assetId" as="select" options={[{ value: "", label: "No equipment selected" }, ...data.assets.map((item) => ({ value: item.id, label: `${item.assetCode} · ${item.name}` }))]} /><Field label="Issue category" name="category" as="select" required options={data.categories?.incidents?.length ? data.categories.incidents : categoryDefaults.incidents} /><Field label="Severity" name="severity" as="select" required options={["Low", "Medium", "High", "Critical"]} /></div><Field label="What happened?" name="description" as="textarea" required minLength={1} placeholder="Describe the issue and its impact" /><Field label="Immediate action taken" name="immediateAction" as="textarea" placeholder="Steps taken to keep people or equipment safe" /><IncidentPhotosField /><div className="modal-help">Your report and photos are visible to you and the administrator/director. Equipment managers can report equipment damage.</div><ModalActions onClose={onClose} primary="Submit incident" /></form>}
     {state.type === "flag-check" && <form onSubmit={onSubmit("complete_checklist_item")} className="modal-form"><div className="context-callout danger-callout"><AlertTriangle size={17} /><span><strong>{data.checklistItems.find((item) => item.id === state.id)?.label ?? "Required check"}</strong><small>This will keep the event marked as needing attention.</small></span></div><Field label="Describe the failed check" name="note" as="textarea" required minLength={5} placeholder="What failed and who has been notified?" /><ModalActions onClose={onClose} primary="Report issue" /></form>}
     {state.type === "resolve-incident" && <form onSubmit={onSubmit("resolve_incident")} className="modal-form"><div className="context-callout"><CheckCircle2 size={17} /><span><strong>{incident?.category}</strong><small>{incident?.description}</small></span></div><Field label="Action taken to complete the job" name="resolution" as="textarea" required minLength={1} placeholder="What was repaired, replaced, or followed up?" /><ModalActions onClose={onClose} primary="Record resolution" /></form>}{state.type === "complete-own-incident" && incident && <form onSubmit={onSubmit("complete_own_incident")} className="modal-form"><input type="hidden" name="incidentId" value={incident.id} /><div className="context-callout"><CheckCircle2 size={17} /><span><strong>{incident.category}</strong><small>{incident.description}</small></span></div><Field label="What did you do to fix it?" name="resolution" as="textarea" required minLength={1} placeholder="Describe the repair or action that completed this job" /><IncidentPhotosField initialValue={incident.photos ?? []} /><ModalActions onClose={onClose} primary="Mark job completed" /></form>}{state.type === "edit-incident" && incident && <form onSubmit={onSubmit("update_incident")} className="modal-form"><input type="hidden" name="incidentId" value={incident.id} /><div className="form-grid"><Field label="Event (if applicable)" name="eventId" as="select" options={[{ value: "", label: "Not event-specific" }, ...data.events.map((item) => ({ value: item.id, label: `${item.title} · ${displayDate(item.date)}` }))]} defaultValue={incident.eventId ?? ""} /><Field label="Equipment (if applicable)" name="assetId" as="select" options={[{ value: "", label: "No equipment selected" }, ...data.assets.map((item) => ({ value: item.id, label: `${item.assetCode} · ${item.name}` }))]} defaultValue={incident.assetId ?? ""} /><Field label="Issue category" name="category" as="select" required options={[...(data.categories?.incidents?.length ? data.categories.incidents : categoryDefaults.incidents), ...(incident.category && !(data.categories?.incidents ?? categoryDefaults.incidents).includes(incident.category) ? [incident.category] : [])]} defaultValue={incident.category} /><Field label="Severity" name="severity" as="select" required options={["Low", "Medium", "High", "Critical"]} defaultValue={incident.severity} /><Field label="Status" name="status" as="select" required options={["Open", "Acknowledged", "In progress", "Resolved", "Closed"]} defaultValue={incident.status} /></div><Field label="What happened?" name="description" as="textarea" required minLength={1} defaultValue={incident.description} /><Field label="Immediate action taken" name="immediateAction" as="textarea" defaultValue={incident.immediateAction ?? ""} /><IncidentPhotosField initialValue={incident.photos ?? []} /><Field label="Resolution notes" name="resolution" as="textarea" defaultValue={incident.resolution ?? ""} /><div className="modal-help">You can edit this record even after it has been resolved or closed.</div><ModalActions onClose={onClose} primary="Save incident changes" /></form>}
-    {state.type === "create-sop" && <form onSubmit={onSubmit("save_rich_sop")} className="modal-form rich-sop-form"><div className="form-grid"><Field label="Procedure title" name="title" required placeholder="e.g. Wireless microphone check" /><Field label="Category" name="category" as="select" options={data.categories?.sops?.length ? data.categories.sops : categoryDefaults.sops} /></div><Field label="Purpose and scope" name="purpose" as="textarea" placeholder="Explain when this procedure is used and who it is for" /><RichSopEditor mode={context.mode} initialBlocks={[]} /><label className="checkbox-field"><input type="checkbox" name="availableToAll" defaultChecked /><span>Available to all team members</span></label><fieldset className="crew-assignment-fieldset"><legend>Assign to specific team members</legend><p>When “Available to all” is off, only selected people can see this procedure.</p><div className="crew-assignment-grid">{people.map((person) => <label className="checkbox-field crew-assignment-option" key={person.id}><input type="checkbox" name="assignedUserIds" value={person.id} /><span><strong>{person.fullName}</strong><small>{person.jobTitle || person.role}</small></span></label>)}</div></fieldset><div className="modal-help">Saved as a draft. A technical lead must verify local instructions before publishing.</div><ModalActions onClose={onClose} primary="Save SOP draft" /></form>}
-    {state.type === "edit-sop" && sop && <form onSubmit={onSubmit("save_rich_sop")} className="modal-form rich-sop-form"><input type="hidden" name="sopId" value={sop.id} /><div className="form-grid"><Field label="Procedure title" name="title" required defaultValue={sop.title} /><Field label="Category" name="category" as="select" options={[...(data.categories?.sops?.length ? data.categories.sops : categoryDefaults.sops), ...(data.categories?.sops?.includes(sop.category) ? [] : [sop.category])]} defaultValue={sop.category} /></div><Field label="Purpose and scope" name="purpose" as="textarea" defaultValue={sop.summary} /><RichSopEditor key={sop.id} mode={context.mode} sopId={sop.id} initialBlocks={defaultSopContent(sop)} /><label className="checkbox-field"><input type="checkbox" name="availableToAll" defaultChecked={sop.availableToAll !== false} /><span>Available to all team members</span></label><fieldset className="crew-assignment-fieldset"><legend>Assign to specific team members</legend><div className="crew-assignment-grid">{people.map((person) => <label className="checkbox-field crew-assignment-option" key={person.id}><input type="checkbox" name="assignedUserIds" value={person.id} defaultChecked={sop.assignedUserIds?.includes(person.id) ?? false} /><span><strong>{person.fullName}</strong><small>{person.jobTitle || person.role}</small></span></label>)}</div></fieldset><div className="modal-help">Saving creates a new draft version. Existing versions remain in the SOP history for review.</div><ModalActions onClose={onClose} primary="Save new draft version" /></form>}
+    {state.type === "create-sop" && <form onSubmit={onSubmit("create_sop")} className="modal-form"><Field label="Procedure title" name="title" required placeholder="e.g. Wireless microphone check" /><Field label="Category" name="category" as="select" options={data.categories?.sops?.length ? data.categories.sops : categoryDefaults.sops} /><Field label="Purpose and scope" name="summary" as="textarea" required minLength={10} placeholder="Explain when to use this procedure and which roles it covers" /><SopDocumentEditor name="contentBlocks" initialBlocks={[]} /><label className="checkbox-field"><input type="checkbox" name="availableToAll" defaultChecked /><span>Available to all team members</span></label><fieldset className="crew-assignment-fieldset"><legend>Assign to specific team members</legend><p>When unselected, this SOP appears only to assigned members unless “Available to all” is checked.</p><div className="crew-assignment-grid">{people.map((person) => <label className="checkbox-field crew-assignment-option" key={person.id}><input type="checkbox" name="assignedUserIds" value={person.id} /><span><strong>{person.fullName}</strong><small>{person.jobTitle || person.role}</small></span></label>)}</div></fieldset><div className="modal-help">New SOPs are saved as drafts. A technical lead must verify IAC-specific details before publication.</div><ModalActions onClose={onClose} primary="Save SOP draft" /></form>}
+    {state.type === "edit-sop" && sop && <form onSubmit={onSubmit("update_sop_content")} className="modal-form"><input type="hidden" name="sopId" value={sop.id} /><Field label="Procedure title" name="title" required defaultValue={sop.title} /><Field label="Category" name="category" as="select" options={data.categories?.sops?.length ? data.categories.sops : categoryDefaults.sops} defaultValue={sop.category} /><Field label="Purpose and scope" name="summary" as="textarea" required minLength={10} defaultValue={sop.summary} /><SopDocumentEditor name="contentBlocks" initialBlocks={sop.contentBlocks?.length ? sop.contentBlocks : sop.steps.map((text) => ({ type: "body" as const, text }))} /><label className="checkbox-field"><input type="checkbox" name="availableToAll" defaultChecked={sop.availableToAll !== false} /><span>Available to all team members</span></label><fieldset className="crew-assignment-fieldset"><legend>Assign to specific team members</legend><div className="crew-assignment-grid">{people.map((person) => <label className="checkbox-field crew-assignment-option" key={person.id}><input type="checkbox" name="assignedUserIds" value={person.id} defaultChecked={sop.assignedUserIds?.includes(person.id) ?? false} /><span><strong>{person.fullName}</strong><small>{person.jobTitle || person.role}</small></span></label>)}</div></fieldset><div className="modal-help">Saving edits creates a new draft version. A technical lead must review it before it can be published again.</div><ModalActions onClose={onClose} primary="Save SOP changes" /></form>}
     {state.type === "edit-sop-audience" && sop && <form onSubmit={onSubmit("update_sop_audience")} className="modal-form"><input type="hidden" name="sopId" value={sop.id} /><label className="checkbox-field"><input type="checkbox" name="availableToAll" defaultChecked={sop.availableToAll !== false} /><span>Show this SOP to every crew member</span></label><fieldset className="crew-assignment-fieldset"><legend>Show to selected team members</legend><p>When “Show to every crew member” is off, only selected members can see it.</p><div className="crew-assignment-grid">{people.map((person) => <label className="checkbox-field crew-assignment-option" key={person.id}><input type="checkbox" name="assignedUserIds" value={person.id} defaultChecked={sop.assignedUserIds?.includes(person.id) ?? false} /><span><strong>{person.fullName}</strong><small>{person.jobTitle || person.role}</small></span></label>)}</div></fieldset><ModalActions onClose={onClose} primary="Save SOP visibility" /></form>}
     {state.type === "publish-sop" && <form onSubmit={onSubmit("publish_sop")} className="modal-form"><div className="context-callout"><BookOpen size={17} /><span><strong>{sop?.title}</strong><small>Version {sop?.version} · {sop?.category}</small></span></div><p className="review-copy">Confirm that an authorized IAC technical lead reviewed the procedure and that all equipment-specific details are accurate.</p><CheckboxField name="reviewConfirmed" label="Technical lead review is complete and details are verified" required /><ModalActions onClose={onClose} primary="Publish procedure" /></form>}
     {state.type === "return-equipment" && <form onSubmit={onSubmit("return_equipment")} className="modal-form"><div className="context-callout"><ArrowDownToLine size={17} /><span><strong>Inspect before completing return</strong><small>{loanAsset?.name ?? "Equipment"} · {loan?.quantity ?? 1} unit{(loan?.quantity ?? 1) === 1 ? "" : "s"} · borrowed by {loanBorrower?.fullName ?? "team member"}</small></span></div><Field label="Return condition" name="condition" as="select" required options={["Good", "Needs service", "Damaged"]} /><Field label="Inspection notes" name="notes" as="textarea" placeholder="Record visible damage, missing accessories, or maintenance needs" /><div className="modal-help">Recording the return closes this person’s loan and updates the equipment’s availability.</div><ModalActions onClose={onClose} primary="Record return" /></form>}
-    {state.type === "read-sop" && sop && <div className="sop-detail"><div className="sop-detail-meta"><StatusPill tone={sop.status === "Published" ? "success" : "warning"}>{sop.status}</StatusPill><span>{sop.category} · v{sop.version}</span>{sop.reviewRequired && <span className="danger-text">Requires IAC technical review</span>}</div>{sop.summary && <p className="sop-purpose">{sop.summary}</p>}<SopRichContentView sop={sop} />{sop.reviewRequired && <div className="sop-review-warning"><AlertTriangle size={16} />This draft requires local technical review before it can be used as an approved procedure.</div>}{hasManagerAccess(user.accessRoles, user.role) && <div className="sop-reader-actions"><button type="button" className="button button-quiet" onClick={() => openModal({ type: "edit-sop", id: sop.id })}>Edit SOP</button>{sop.status === "Draft" && <button type="button" className="button button-primary sop-publish-button" onClick={() => openModal({ type: "publish-sop", id: sop.id })}>Review & publish</button>}</div>}</div>}
-    {state.type === "event-report" && event && hasManagerAccess(user.accessRoles, user.role) && <div className="event-report-content"><div className="event-report-toolbar"><span>Generated {formatStamp(new Date().toISOString())}</span><button type="button" className="button button-primary" onClick={() => window.print()}><FileText size={15} />Print / save PDF</button></div><div className="event-report-summary"><div><small>EVENT</small><strong>{event.title}</strong></div><div><small>DATE & VENUE</small><strong>{displayDate(event.date)} · {event.venue}</strong></div><div><small>PROGRAM START</small><strong>{event.startedAt ? formatStamp(event.startedAt) : "Not started"}</strong></div><div><small>PROGRAM END</small><strong>{event.endedAt ? formatStamp(event.endedAt) : "Not ended"}</strong></div></div><section className="event-report-section"><h3>Attendance · {eventCrew.filter((item) => item.response === "Accepted").length} confirmed of {eventCrew.length} assigned</h3>{eventCrew.length ? <div className="event-report-list">{eventCrew.map((assignment) => { const person = data.profiles.find((item) => item.id === assignment.userId); return <div key={assignment.id}><span><strong>{person?.fullName ?? "Team member"}</strong><small>{assignment.roleName}</small></span><StatusPill tone={assignment.response === "Accepted" ? "success" : assignment.response === "Declined" ? "danger" : "warning"}>{assignment.response === "Accepted" ? "Attending" : assignment.response === "Declined" ? "Not attending" : "Awaiting"}</StatusPill></div>; })}</div> : <p>No crew assigned.</p>}</section><section className="event-report-section"><h3>Checklist · {eventChecklistItems.filter((item) => item.status === "Complete").length} of {eventChecklistItems.length} complete</h3>{eventChecklistItems.length ? <div className="event-report-list">{eventChecklistItems.map((item) => <div key={item.id}><span><strong>{item.label}</strong><small>{data.profiles.find((person) => person.id === item.userId)?.fullName ?? "Team member"}{item.required ? " · Required" : " · Optional"}</small></span><StatusPill tone={item.status === "Complete" ? "success" : item.status === "Needs attention" ? "danger" : "warning"}>{item.status}</StatusPill></div>)}</div> : <p>No checklist tasks assigned.</p>}</section><section className="event-report-section"><h3>Incident reports · {eventIncidents.length}</h3>{eventIncidents.length ? <div className="event-report-list">{eventIncidents.map((incident) => <div key={incident.id}><span><strong>{incident.category} · {incident.severity}</strong><small>{data.profiles.find((person) => person.id === incident.reportedBy)?.fullName ?? "Team member"} · {formatStamp(incident.createdAt)} · {incident.description}</small>{incident.resolution && <small>Resolution: {incident.resolution}</small>}</span><StatusPill tone={incident.status === "Resolved" || incident.status === "Closed" ? "success" : "warning"}>{incident.status}</StatusPill></div>)}</div> : <p>No event-linked incidents were reported.</p>}</section><section className="event-report-section"><h3>Chronological program activity · {eventTimeline.length}</h3>{eventTimeline.length ? <ol className="event-report-timeline">{eventTimeline.map((item) => <li key={item.id}><time>{formatStamp(item.occurredAt)}</time><span><strong>{data.profiles.find((person) => person.id === item.actorId)?.fullName ?? "Team member"}</strong><small>{item.summary}</small></span></li>)}</ol> : <p>Activity will appear here while the program is running. This includes roster, checklist, incident, and equipment handoff changes.</p>}</section><p className="event-report-footnote">This report includes activity recorded by the app while the program was running. Equipment actions without an event context stay in the equipment history.</p></div>}
-    {state.type === "show-event" && event && <div className="event-modal-content"><div className="event-modal-date"><CalendarDays size={16} />{displayDate(event.date)} · {displayTime(event.startTime)}–{displayTime(event.endTime)}</div><div className="event-phase-modal"><span><small>CURRENT PROGRAM PHASE</small><strong><Clock3 size={14} />{event.programPhase ?? phaseOptions(data)[0]}</strong></span>{can(user.accessRoles ?? user.role, "manage_events") && <div className="program-phase-picker-field modal-program-phase-picker"><span>Change phase</span><ProgramPhaseButtons data={data} event={event} onSelect={(phase) => void run("set_event_program_phase", { eventId: event.id, programPhase: phase })} /><small>Required incomplete tasks from earlier phases are marked urgent.</small></div>}</div><div className="event-details-grid"><span><small>VENUE</small><strong>{event.venue}</strong></span><span><small>SETUP / ARRIVAL</small><strong>{displayTime(event.setupTime)}</strong></span><span><small>CATEGORY</small><strong>{event.category}</strong></span><span><small>PROGRAM START</small><strong>{event.startedAt ? formatStamp(event.startedAt) : "Not started"}</strong></span><span><small>PROGRAM END</small><strong>{event.endedAt ? formatStamp(event.endedAt) : "Not ended"}</strong></span></div><div className="event-modal-crew"><small>CREW ATTENDANCE · {eventCrew.filter((assignment) => assignment.response === "Accepted").length} attending · {eventCrew.filter((assignment) => assignment.response === "Declined").length} not attending · {eventCrew.filter((assignment) => assignment.response === "Pending").length} awaiting</small>{eventCrew.length ? <div className="event-crew-list">{eventCrew.map((assignment) => { const person = data.profiles.find((item) => item.id === assignment.userId); return <div className="event-crew-line" key={assignment.id}><span>{person?.fullName ?? assignment.roleName}<small>{assignment.roleName}</small></span>{<StatusPill tone={assignment.response === "Accepted" ? "success" : assignment.response === "Declined" ? "danger" : "warning"}>{assignment.response === "Accepted" ? "Attending" : assignment.response === "Declined" ? "Not attending" : "No response"}</StatusPill>}</div>; })}</div> : <div className="subtle-empty">No crew assigned.</div>}</div><p>{event.description}</p>{event.publicInfo && <div className="public-note">{event.publicInfo}</div>}{event.privateNotes && isStaff(user.role) && <div className="private-note"><ShieldCheck size={15} /><span><small>INTERNAL NOTE</small>{event.privateNotes}</span></div>}{event.status === "Published" && eventAssignment && <div className="rsvp-actions"><span>{eventAssignment.response === "Accepted" ? "You’re attending" : eventAssignment.response === "Declined" ? "You can’t attend" : "Can you attend?"}</span><div className="rsvp-buttons"><button className="button button-small button-primary" onClick={() => void run("set_event_response", { assignmentId: eventAssignment.id, response: "Accepted" })}>I can attend</button><button className="button button-small button-quiet" onClick={() => void run("set_event_response", { assignmentId: eventAssignment.id, response: "Declined" })}>I can’t attend</button></div></div>}{hasManagerAccess(user.accessRoles, user.role) && <div className="event-management-actions modal-event-actions">{can(user.accessRoles ?? user.role, "manage_events") && event.status === "Published" && !event.startedAt && <button type="button" className="button button-small button-primary" onClick={() => void run("start_event_program", { eventId: event.id })}>Start program</button>}{can(user.accessRoles ?? user.role, "manage_events") && event.status === "Published" && event.startedAt && !event.endedAt && <button type="button" className="button button-small button-danger" onClick={() => { if (window.confirm(`End the program “${event.title}” and notify its crew?`)) void run("end_event_program", { eventId: event.id }); }}>End program</button>}<button type="button" className="button button-small button-quiet" onClick={() => openModal({ type: "event-report", id: event.id })}>Event report</button></div>}</div>}
+    {state.type === "read-sop" && sop && <div className="sop-detail"><div className="sop-detail-meta"><StatusPill tone={sop.status === "Published" ? "success" : "warning"}>{sop.status}</StatusPill><span>{sop.category} · version {sop.version}</span>{sop.reviewRequired && <span className="danger-text">Requires IAC technical review</span>}</div><ExpandableText text={sop.summary} lines={4} className="sop-purpose" /><SopDocumentView sop={sop} />{sop.reviewRequired && <div className="sop-review-warning"><AlertTriangle size={16} />This procedure has not been reviewed by an IAC technical lead.</div>}<SopPhotoControl sop={sop} user={user} run={run} /><div className="sop-detail-actions">{can(user.accessRoles ?? user.role, "manage_sops") && <><button className="button button-quiet" onClick={() => openModal({ type: "edit-sop", id: sop.id })}><Pencil size={14} />Edit SOP</button><button className="button button-quiet danger-text" onClick={() => { if (window.confirm(`Delete “${sop.title}”? This cannot be undone.`)) { void run("delete_sop", { sopId: sop.id }); onClose(); } }}><Trash2 size={14} />Delete SOP</button></>}{sop.status === "Draft" && can(user.accessRoles ?? user.role, "manage_sops") && <button className="button button-primary" onClick={() => openModal({ type: "publish-sop", id: sop.id })}>Review & publish</button>}</div></div>}
+    {state.type === "create-calendar-program" && <form onSubmit={onSubmit("create_calendar_program")} className="modal-form"><Field label="Program name" name="title" required placeholder="e.g. Du’a Tawassul" /><Field label="Weekly day" name="weekday" as="select" required defaultValue="2" options={weekdayNames.map((name, index) => ({ value: String(index), label: name }))} /><div className="form-grid"><Field label="Start time (optional)" name="startTime" type="time" /><Field label="End time (optional)" name="endTime" type="time" /></div><Field label="Location (optional)" name="venue" placeholder="Room or hall" /><Field label="Notes (optional)" name="description" as="textarea" placeholder="Speaker or other schedule detail" /><input type="hidden" name="timeZone" value="America/New_York" /><div className="modal-help">This repeats on the selected weekday and appears only in Calendar. It does not create an attendance event or appear in List.</div><ModalActions onClose={onClose} primary="Add to calendar" /></form>}
+    {state.type === "edit-calendar-program" && calendarProgram && <form onSubmit={onSubmit("update_calendar_program")} className="modal-form"><input type="hidden" name="calendarProgramId" value={calendarProgram.id} /><Field label="Program name" name="title" required defaultValue={calendarProgram.title} /><Field label="Weekly day" name="weekday" as="select" required defaultValue={String(calendarProgram.weekday)} options={weekdayNames.map((name, index) => ({ value: String(index), label: name }))} /><div className="form-grid"><Field label="Start time (optional)" name="startTime" type="time" defaultValue={calendarProgram.startTime} /><Field label="End time (optional)" name="endTime" type="time" defaultValue={calendarProgram.endTime} /></div><Field label="Location (optional)" name="venue" defaultValue={calendarProgram.venue} /><Field label="Notes (optional)" name="description" as="textarea" defaultValue={calendarProgram.description} /><input type="hidden" name="timeZone" value={calendarProgram.timeZone || "America/New_York"} /><ModalActions onClose={onClose} primary="Save schedule" /></form>}
+    {state.type === "show-calendar-program" && calendarProgram && <div className="calendar-program-detail"><span className="calendar-kind-label mini-label">MINI PROGRAM · SCHEDULE ONLY</span><h3>{calendarProgram.title}</h3><p>{state.date ? displayDate(state.date) : weekdayNames[calendarProgram.weekday]} · every {weekdayNames[calendarProgram.weekday]}{calendarProgram.startTime ? ` · ${displayTime(calendarProgram.startTime)}${calendarProgram.endTime ? `–${displayTime(calendarProgram.endTime)}` : ""}` : " · time to be confirmed"}</p>{calendarProgram.venue && <p><strong>Location:</strong> {calendarProgram.venue}</p>}{calendarProgram.description && <ExpandableText text={calendarProgram.description} lines={4} />}<div className="modal-help">This calendar entry is informational. It does not ask crew to attend and does not appear in the event list.</div>{can(user.accessRoles ?? user.role, "manage_events") && <div className="modal-actions"><button className="button button-quiet" onClick={() => openModal({ type: "edit-calendar-program", id: calendarProgram.id })}>Edit schedule</button><button className="button button-quiet danger-text" onClick={() => { if (window.confirm(`Remove “${calendarProgram.title}” from the weekly calendar?`)) { void run("delete_calendar_program", { calendarProgramId: calendarProgram.id }); onClose(); } }}>Delete</button><button type="button" className="button button-quiet" onClick={onClose}>Close</button></div>}</div>}
+    {state.type === "show-event" && event && <div className="event-modal-content"><div className="event-modal-date"><CalendarDays size={16} />{displayDate(event.date)} · {displayTime(event.startTime)}–{displayTime(event.endTime)}</div><div className="event-phase-modal"><span><small>CURRENT PROGRAM PHASE</small><strong><Clock3 size={14} />{event.programPhase ?? phaseOptions(data)[0]}</strong></span>{can(user.accessRoles ?? user.role, "manage_events") && <div className="program-phase-picker-field modal-program-phase-picker"><span>Change phase</span><ProgramPhaseButtons data={data} event={event} onSelect={(phase) => void run("set_event_program_phase", { eventId: event.id, programPhase: phase })} /><small>Required incomplete tasks from earlier phases are marked urgent.</small></div>}</div><div className="event-details-grid"><span><small>VENUE</small><strong>{event.venue}</strong></span><span><small>SETUP / ARRIVAL</small><strong>{displayTime(event.setupTime)}</strong></span><span><small>CATEGORY</small><strong>{event.category}</strong></span></div><div className="event-modal-crew"><small>CREW ATTENDANCE · {eventCrew.filter((assignment) => assignment.response === "Accepted").length} attending · {eventCrew.filter((assignment) => assignment.response === "Declined").length} not attending · {eventCrew.filter((assignment) => assignment.response === "Pending").length} awaiting</small>{eventCrew.length ? <div className="event-crew-list">{eventCrew.map((assignment) => { const person = data.profiles.find((item) => item.id === assignment.userId); return <div className="event-crew-line" key={assignment.id}><span>{person?.fullName ?? assignment.roleName}<small>{assignment.roleName}</small></span><StatusPill tone={assignment.response === "Accepted" ? "success" : assignment.response === "Declined" ? "danger" : "warning"}>{assignment.response === "Accepted" ? "Attending" : assignment.response === "Declined" ? "Not attending" : "No response"}</StatusPill></div>; })}</div> : <div className="subtle-empty">No crew assigned.</div>}</div><ExpandableText text={event.description || "No description has been added."} lines={5} />{event.publicInfo && <div className="public-note">{event.publicInfo}</div>}{event.privateNotes && isStaff(user.role) && <div className="private-note"><ShieldCheck size={15} /><span><small>INTERNAL NOTE</small>{event.privateNotes}</span></div>}{event.status === "Published" && eventAttendance && <div className="rsvp-actions"><span>{eventAttendance.response === "Accepted" ? "You’re attending" : eventAttendance.response === "Declined" ? "You can’t attend" : "Can you attend?"}</span><button className="button button-small button-primary" onClick={() => void run("set_event_response", { eventId: event.id, response: "Accepted" })}>I can attend</button><button className="button button-small button-quiet" onClick={() => void run("set_event_response", { eventId: event.id, response: "Declined" })}>I can’t attend</button></div>}</div>}
+    {state.type === "event-report" && event && hasManagerAccess(user.accessRoles, user.role) && <div className="event-report-content"><div className="event-report-top"><div><div className="event-modal-date"><CalendarDays size={16} />{displayDate(event.date)} · {event.venue}</div><p>{event.startedAt ? `Started ${formatStamp(event.startedAt)}` : "Program has not started"}{event.endedAt ? ` · Ended ${formatStamp(event.endedAt)}` : event.startedAt ? " · In progress" : ""}</p></div><button type="button" className="button button-small button-quiet" onClick={() => window.print()}><FileText size={14} />Print report</button></div><div className="event-report-metrics"><div><strong>{eventCrew.filter((person) => person.response === "Accepted").length}</strong><span>Attending</span></div><div><strong>{eventReportChecklist.filter((item) => item.status === "Complete").length}/{eventReportChecklist.length}</strong><span>Checklist complete</span></div><div><strong>{eventReportIncidents.length}</strong><span>Incident reports</span></div><div><strong>{eventReportActivity.length}</strong><span>Activity records</span></div></div><section className="event-report-section"><h3>Crew attendance</h3>{eventCrew.length ? <div className="event-crew-list">{eventCrew.map((person) => <div className="event-crew-line" key={person.id}><span>{data.profiles.find((profile) => profile.id === person.userId)?.fullName ?? person.roleName}<small>{person.roleName}</small></span><StatusPill tone={person.response === "Accepted" ? "success" : person.response === "Declined" ? "danger" : "warning"}>{person.response === "Accepted" ? "Attending" : person.response === "Declined" ? "Not attending" : "No response"}</StatusPill></div>)}</div> : <p>No attendance responses were recorded.</p>}</section><section className="event-report-section"><h3>Checklist progress</h3>{eventReportChecklist.length ? <div className="event-report-list">{eventReportChecklist.map((item) => <div key={item.id}><span>{item.label}<small>{data.profiles.find((person) => person.id === item.userId)?.fullName ?? "Unassigned"}</small></span><StatusPill tone={item.status === "Complete" ? "success" : item.status === "Needs attention" ? "danger" : "warning"}>{item.status}</StatusPill></div>)}</div> : <p>No checklist tasks are linked to this event.</p>}</section><section className="event-report-section"><h3>Incident reports</h3>{eventReportIncidents.length ? <div className="event-report-list">{eventReportIncidents.map((item) => <div key={item.id}><span>{item.category}: {item.description}<small>{item.severity} · {data.profiles.find((person) => person.id === item.reportedBy)?.fullName ?? "Team member"}</small></span><StatusPill tone={item.status === "Resolved" || item.status === "Closed" ? "success" : item.severity === "Critical" || item.severity === "High" ? "danger" : "warning"}>{item.status}</StatusPill></div>)}</div> : <p>No incident reports were linked to this event.</p>}</section><section className="event-report-section"><h3>Activity from program start{event.endedAt ? " to end" : " to now"}</h3>{eventReportActivity.length ? <ol className="event-report-timeline">{eventReportActivity.map((activity) => { const detail = Object.entries(activity.details).map(([key, value]) => { const personId = ["user_id", "custodian_id"].includes(key) && typeof value === "string" ? value : ""; const person = personId ? data.profiles.find((profile) => profile.id === personId) : undefined; return `${key.replaceAll("_", " ")}: ${person?.fullName ?? String(value)}`; }).join(" · "); return <li key={activity.id}><time>{formatStamp(activity.createdAt)}</time><div><strong>{activity.action}</strong>{detail && <small>{detail}</small>}</div></li>; })}</ol> : <p>No program activity has been captured yet.</p>}</section><div className="modal-actions"><button type="button" className="button button-primary" onClick={onClose}>Done</button></div></div>}
   </section></div>;
 }
 
@@ -1872,6 +1928,204 @@ function ChecklistTaskListEditor({ name, initialItems }: { name: string; initial
   const [tasks, setTasks] = useState<ChecklistTemplateTask[]>(() => initialItems.map((task) => ({ ...task })));
   const updateTask = (taskId: string, updates: Partial<ChecklistTemplateTask>) => setTasks((current) => current.map((task) => task.id === taskId ? { ...task, ...updates } : task));
   return <section className="checklist-task-editor"><div className="checklist-task-editor-heading"><strong>Tasks</strong><small>Add the steps in the order the crew should complete them.</small></div>{tasks.length ? <div className="checklist-task-editor-list">{tasks.map((task, index) => <div className="checklist-task-editor-row" key={task.id}><label className="form-field"><span>Task {index + 1}</span><input value={task.label} onChange={(event) => updateTask(task.id, { label: event.currentTarget.value })} placeholder="Describe one checklist task" /></label><label className="checkbox-field"><input type="checkbox" checked={task.required} onChange={(event) => updateTask(task.id, { required: event.currentTarget.checked })} /><span>Required</span></label><button type="button" className="icon-button" aria-label={`Remove task ${index + 1}`} title="Remove task" onClick={() => setTasks((current) => current.filter((item) => item.id !== task.id))}><Trash2 size={14} /></button></div>)}</div> : <div className="subtle-empty">Add at least one task to save this template.</div>}<button type="button" className="button button-small button-quiet checklist-add-task" onClick={() => setTasks((current) => [...current, { id: crypto.randomUUID(), label: "", required: true }])}><Plus size={14} />Add task</button><input type="hidden" name={name} value={JSON.stringify(tasks)} /></section>;
+}
+
+function escapeEditorText(value: string) { return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;"); }
+function sopBlockSize(block: SopContentBlock) { return block.fontSize ?? (block.type === "title" ? 30 : block.type === "heading" ? 24 : block.type === "subheading" ? 19 : 16); }
+function sopEditorHtml(blocks: SopContentBlock[]) {
+  return blocks.map((block) => block.type === "image"
+    ? `<img data-sop-path="${escapeEditorText(block.path ?? "")}" alt="${escapeEditorText(block.alt ?? "")}" src="${escapeEditorText(block.url ?? block.path ?? "")}">`
+    : `<p data-sop-type="${block.type}" style="font-size:${sopBlockSize(block)}px">${escapeEditorText(block.text ?? "")}</p>`).join("");
+}
+function parseSopEditor(root: HTMLDivElement): SopContentBlock[] {
+  const blocks: SopContentBlock[] = [];
+  for (const node of Array.from(root.childNodes)) {
+    const infoElement = node instanceof HTMLElement ? node : null;
+    const tag = infoElement?.tagName.toLowerCase();
+    const typeValue = infoElement?.dataset.sopType ?? (tag === "h1" ? "title" : tag === "h2" ? "heading" : tag === "h3" ? "subheading" : "body");
+    const type = (["title", "heading", "subheading"].includes(typeValue) ? typeValue : "body") as "title" | "heading" | "subheading" | "body";
+    const fontSize = Math.min(48, Math.max(10, Number.parseInt(infoElement?.style.fontSize ?? "", 10) || (type === "title" ? 30 : type === "heading" ? 24 : type === "subheading" ? 19 : 16)));
+    let text = "";
+    const flushText = () => {
+      const content = text.replace(/\u00a0/g, " ").trim();
+      if (content) blocks.push({ type, text: content, fontSize });
+      text = "";
+    };
+    const visit = (current: Node) => {
+      if (current instanceof HTMLImageElement) {
+        flushText();
+        const path = current.dataset.sopPath;
+        if (path) blocks.push({ type: "image", path, alt: current.alt });
+        return;
+      }
+      if (current.nodeType === Node.TEXT_NODE) { text += current.textContent ?? ""; return; }
+      if (current instanceof HTMLBRElement) { text += "\n"; return; }
+      current.childNodes.forEach(visit);
+    };
+    visit(node);
+    flushText();
+  }
+  return blocks.slice(0, 160);
+}
+
+function SopDocumentEditor({ name, initialBlocks }: { name: string; initialBlocks: SopContentBlock[] }) {
+  const editorRef = useRef<HTMLDivElement>(null);
+  const editorInitialized = useRef(false);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const savedRange = useRef<Range | null>(null);
+  const [blocks, setBlocks] = useState(initialBlocks);
+  const [uploading, setUploading] = useState(false);
+  const [error, setError] = useState("");
+  const sync = () => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    editor.querySelectorAll("img:not([data-sop-path])").forEach((image) => image.remove());
+    setBlocks(parseSopEditor(editor));
+  };
+  const saveSelection = () => {
+    const editor = editorRef.current;
+    const selection = window.getSelection();
+    if (editor && selection?.rangeCount && editor.contains(selection.anchorNode)) savedRange.current = selection.getRangeAt(0).cloneRange();
+  };
+  const applyBlockFormat = (type: "title" | "heading" | "subheading" | "body") => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    editor.focus();
+    const selection = window.getSelection();
+    if (savedRange.current && editor.contains(savedRange.current.startContainer)) {
+      selection?.removeAllRanges();
+      selection?.addRange(savedRange.current);
+    }
+    const anchor = selection?.anchorNode;
+    const element = anchor instanceof Element ? anchor : anchor?.parentElement;
+    const block = element?.closest("p,div,h1,h2,h3,blockquote") as HTMLElement | null;
+    if (!block || !editor.contains(block)) return;
+    block.dataset.sopType = type;
+    if (!block.style.fontSize) block.style.fontSize = `${type === "title" ? 30 : type === "heading" ? 24 : type === "subheading" ? 19 : 16}px`;
+    savedRange.current = selection?.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
+    sync();
+  };
+  const applyFontSize = (size: number) => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    editor.focus();
+    const selection = window.getSelection();
+    if (savedRange.current && editor.contains(savedRange.current.startContainer)) {
+      selection?.removeAllRanges();
+      selection?.addRange(savedRange.current);
+    }
+    const anchor = selection?.anchorNode;
+    const element = anchor instanceof Element ? anchor : anchor?.parentElement;
+    const block = element?.closest("p,div,h1,h2,h3,blockquote") as HTMLElement | null;
+    if (!block || !editor.contains(block)) return;
+    block.style.fontSize = `${Math.min(48, Math.max(10, size))}px`;
+    savedRange.current = selection?.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
+    sync();
+  };
+  const addImage = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!file) return;
+    setUploading(true); setError("");
+    try {
+      const normalizedFile = await normalizeBrowserImage(file);
+      if (!normalizedFile.type.startsWith("image/")) throw new Error("Choose an image for this SOP.");
+      const form = new FormData(); form.append("kind", "sop"); form.append("file", normalizedFile);
+      const response = await fetch("/api/media", { method: "POST", body: form });
+      const result = await response.json() as { path?: string; url?: string; name?: string; error?: string };
+      if (!response.ok || !result.path) throw new Error(result.error ?? "The image could not be uploaded.");
+      const editor = editorRef.current;
+      if (!editor) return;
+      editor.focus();
+      const selection = window.getSelection();
+      if (savedRange.current && editor.contains(savedRange.current.startContainer)) {
+        selection?.removeAllRanges(); selection?.addRange(savedRange.current);
+      }
+      const image = document.createElement("img");
+      image.dataset.sopPath = result.path;
+      image.alt = normalizedFile.name;
+      image.src = result.url ?? result.path;
+      const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+      if (range && editor.contains(range.startContainer)) {
+        range.deleteContents(); range.insertNode(image);
+        const lineBreak = document.createElement("br"); image.after(lineBreak);
+        range.setStartAfter(lineBreak); range.collapse(true); selection?.removeAllRanges(); selection?.addRange(range);
+        savedRange.current = range.cloneRange();
+      } else editor.append(image, document.createElement("br"));
+      sync();
+    } catch (failure) { setError(failure instanceof Error ? failure.message : "The image could not be added."); }
+    finally { setUploading(false); }
+  };
+  return <section className="sop-document-editor"><div className="checklist-task-editor-heading"><strong>Instructions</strong><small>Write everything in one page. Select a line to style it, or insert a photo between instructions.</small></div><div className="sop-editor-toolbar"><label><span>Text style</span><select defaultValue="body" onMouseDown={saveSelection} onChange={(event) => applyBlockFormat(event.currentTarget.value as "title" | "heading" | "subheading" | "body")}><option value="title">Title</option><option value="heading">Heading</option><option value="subheading">Subheading</option><option value="body">Body</option></select></label><label><span>Text size</span><select defaultValue="16" onMouseDown={saveSelection} onChange={(event) => applyFontSize(Number(event.currentTarget.value))}>{[12, 14, 16, 18, 22, 28, 32, 40, 48].map((size) => <option key={size} value={size}>{size} px</option>)}</select></label><button type="button" className="button button-small button-quiet" disabled={uploading} onMouseDown={saveSelection} onClick={() => imageInputRef.current?.click()}><Plus size={14} />{uploading ? "Adding image…" : "Add image"}</button><input ref={imageInputRef} className="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,image/avif" onChange={(event) => void addImage(event)} /></div><div ref={(node) => { editorRef.current = node; if (node && !editorInitialized.current) { node.innerHTML = sopEditorHtml(initialBlocks); editorInitialized.current = true; } }} className="sop-document-editable" contentEditable suppressContentEditableWarning role="textbox" aria-label="SOP instructions" aria-multiline="true" data-placeholder="Write the procedure here…" onInput={sync} onKeyUp={saveSelection} onMouseUp={saveSelection} onBlur={sync} /><input type="hidden" name={name} value={JSON.stringify(blocks)} />{error && <small role="alert" className="field-error">{error}</small>}</section>;
+}
+
+function SopDocumentView({ sop }: { sop: AppData["sops"][number] }) {
+  const blocks = sop.contentBlocks ?? [];
+  if (!blocks.length) return <ol className="sop-legacy-steps">{sop.steps.map((step, index) => <li key={`${sop.id}-${index}`}><span>{String(index + 1).padStart(2, "0")}</span><p>{step}</p></li>)}</ol>;
+  return <div className="sop-document-view">{blocks.map((block, index) => block.type === "image"
+    ? <figure key={`${sop.id}-image-${index}`}><NextImage unoptimized src={block.url ?? block.path ?? ""} alt={block.alt || `${sop.title} instruction image`} width={1000} height={720} /></figure>
+    : <p key={`${sop.id}-text-${index}`} className={`sop-document-${block.type}`} style={{ fontSize: `${sopBlockSize(block)}px` }}>{block.text}</p>)}</div>;
+}
+
+function SopPhotoControl({ sop, user, run }: { sop: AppData["sops"][number]; user: Profile; run: (action: string, payload?: Record<string, unknown>) => Promise<void> }) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const canManage = can(user.accessRoles ?? user.role, "manage_sops");
+  const photos = sop.photos ?? [];
+  const addPhotos = async (event: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.currentTarget.files ?? []);
+    event.currentTarget.value = "";
+    if (photos.length + files.length > 8) { setMessage("Add up to eight photos to each SOP."); return; }
+    setBusy(true); setMessage("");
+    try {
+      const uploaded: string[] = [];
+      for (const file of files) {
+        if (!file.type.startsWith("image/") || file.size > 15 * 1024 * 1024) throw new Error("Choose image files smaller than 15 MB each.");
+        const normalizedFile = await normalizeBrowserImage(file);
+        if (!normalizedFile.type.startsWith("image/")) throw new Error("Choose a photo. Videos and documents cannot be used as SOP images.");
+        const form = new FormData(); form.append("kind", "sop"); form.append("file", normalizedFile);
+        const response = await fetch("/api/media", { method: "POST", body: form });
+        const result = await response.json() as { path?: string; error?: string };
+        if (!response.ok || !result.path) throw new Error(result.error ?? `Could not upload ${file.name}.`);
+        uploaded.push(result.path);
+      }
+      await run("set_sop_photos", { sopId: sop.id, photos: [...photos.map((photo) => photo.path), ...uploaded] });
+      setMessage("");
+    } catch (error) { setMessage(error instanceof Error ? error.message : "Could not add SOP photos."); }
+    finally { setBusy(false); }
+  };
+  const removePhoto = (path: string) => {
+    setBusy(true);
+    void run("set_sop_photos", { sopId: sop.id, photos: photos.filter((photo) => photo.path !== path) })
+      .then(() => setMessage(""))
+      .finally(() => setBusy(false));
+  };
+  return <section className="sop-photo-section"><div className="sop-photo-heading"><div><strong>Reference photos</strong><small>{photos.length} of 8 · visible to the crew who can view this SOP</small></div></div>{photos.length > 0 && <div className="sop-photo-gallery">{photos.map((photo, index) => <figure key={`${sop.id}-${photo.path}`}><a href={photo.url} target="_blank" rel="noreferrer"><NextImage unoptimized src={photo.url} alt={`${sop.title} reference ${index + 1}`} width={480} height={320} /></a>{canManage && <button type="button" disabled={busy} className="button button-small button-quiet danger-text" onClick={() => removePhoto(photo.path)}>Remove photo</button>}</figure>)}</div>}{canManage && <div className="sop-photo-controls"><input ref={inputRef} className="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp,image/gif" multiple onChange={(event) => void addPhotos(event)} /><button type="button" className="button button-small button-quiet" disabled={busy || photos.length >= 8} onClick={() => inputRef.current?.click()}><Plus size={14} />{busy ? "Saving…" : "Add photos"}</button><small>JPEG, PNG, WebP, or GIF · up to 15 MB each</small></div>}{message && <small role="status" className="sop-photo-message">{message}</small>}</section>;
+}
+
+function AssetPhotoControl({ asset, run }: { asset: AppData["assets"][number]; run: (action: string, payload?: Record<string, unknown>) => Promise<void> }) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const choosePhoto = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!file) return;
+    setBusy(true); setMessage("");
+    try {
+      const normalizedFile = await normalizeBrowserImage(file);
+      if (!normalizedFile.type.startsWith("image/")) throw new Error("Choose a photo for this equipment item.");
+      const form = new FormData(); form.append("kind", "asset"); form.append("file", normalizedFile);
+      const response = await fetch("/api/media", { method: "POST", body: form });
+      const result = await response.json() as { path?: string; error?: string };
+      if (!response.ok || !result.path) throw new Error(result.error || "Photo upload failed.");
+      await run("set_asset_image", { assetId: asset.id, imagePath: result.path });
+      setMessage("Photo saved.");
+    } catch (error) { setMessage(error instanceof Error ? error.message : "Photo upload failed."); }
+    finally { setBusy(false); }
+  };
+  return <section className="asset-photo-controls"><div><strong>Equipment photo</strong><small>Only administrators can change this image.</small></div><input ref={inputRef} className="visually-hidden" type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => void choosePhoto(event)} /><button type="button" className="button button-small button-quiet" disabled={busy} onClick={() => inputRef.current?.click()}>{busy ? "Saving…" : asset.imageUrl ? "Replace photo" : "Add photo"}</button>{asset.imageUrl && <button type="button" className="button button-small button-quiet danger-text" disabled={busy} onClick={() => { setBusy(true); void run("set_asset_image", { assetId: asset.id, imagePath: null }).then(() => setMessage("Photo removed.")).finally(() => setBusy(false)); }}>Remove photo</button>}{message && <small role="status">{message}</small>}</section>;
 }
 
 function HandoffDateFields() {
@@ -1919,13 +2173,20 @@ function PasswordField({ label, name, autoComplete, minLength }: { label: string
 
 function CheckboxField({ name, label, required = false, checked = false }: { name: string; label: string; required?: boolean; checked?: boolean }) { return <label className="checkbox-field"><input name={name} type="checkbox" required={required} defaultChecked={checked} /><span>{label}</span></label>; }
 
-function ProductionRoleFields({ selected }: { selected: string[] }) {
-  return <fieldset className="form-field access-role-field production-role-field"><legend>Production roles</legend><div className="access-role-grid">{productionPositions.map((role) => <label className="checkbox-field" key={role}><input name="productionRoles" type="checkbox" value={role} defaultChecked={selected.includes(role)} /><span>{role}</span></label>)}</div><small>Select all production jobs this person handles. These do not change their app access.</small></fieldset>;
+function ProductionRoleFields({ selected, roles = [] }: { selected: string[]; roles?: ProductionRoleDefinition[] }) {
+  const activeNames = roles.length ? roles.filter((role) => role.active).map((role) => role.name) : productionPositions;
+  const names = [...new Set([...activeNames, ...selected])];
+  return <fieldset className="form-field access-role-field production-role-field"><legend>Production roles</legend><div className="access-role-grid">{names.map((role) => { const inactive = roles.some((item) => item.name === role && !item.active); return <label className="checkbox-field" key={role}><input name="productionRoles" type="checkbox" value={role} defaultChecked={selected.includes(role)} /><span>{role}{inactive ? " · inactive" : ""}</span></label>; })}</div><small>Select all production jobs this person handles. These do not change their app access.</small></fieldset>;
 }
 
 function AccessRoleFields({ selected, includeAdministrator = true }: { selected: AppRole[]; includeAdministrator?: boolean }) {
   const selectableRoles = accessRoles.filter((role) => includeAdministrator || role !== "Administrator");
   return <fieldset className="form-field access-role-field"><legend>App access roles</legend><div className="access-role-grid">{selectableRoles.map((role) => <label className="checkbox-field" key={role}><input name="accessRoles" type="checkbox" value={role} defaultChecked={selected.includes(role)} /><span>{role}</span></label>)}</div><small>A person can have more than one role. Their permissions combine. Only an administrator can grant administrator access.</small></fieldset>;
+}
+
+function CustomAccessRoleFields({ roles = [], selected = [] }: { roles?: AppAccessRoleDefinition[]; selected?: string[] }) {
+  const available = [...roles.filter((role) => role.active || selected.includes(role.id))];
+  return <fieldset className="form-field access-role-field"><legend>Custom app roles</legend>{available.length ? <div className="access-role-grid">{available.map((role) => <label className="checkbox-field" key={role.id}><input name="customAccessRoles" type="checkbox" value={role.id} defaultChecked={selected.includes(role.id)} /><span>{role.name}{role.active ? "" : " · inactive"}<small>Uses {role.templateRole} permissions</small></span></label>)}</div> : <p className="role-catalog-empty">No custom app roles yet. An administrator can add one in Settings.</p>}<small>These roles use an existing safe permission preset. Administrator and Director access cannot be copied into a custom role.</small></fieldset>;
 }
 
 function ModalActions({ onClose, primary }: { onClose: () => void; primary: string }) { return <div className="modal-actions"><button type="button" className="button button-quiet" onClick={onClose}>Cancel</button><button type="submit" className="button button-primary">{primary}<ArrowRight size={15} /></button></div>; }

@@ -4,8 +4,8 @@ import { getSessionContext } from "@/lib/auth";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { addAudit, updateDemoStore } from "@/lib/store";
 import { can, canIssueEquipment } from "@/lib/policy.mjs";
-import type { AppData, AppRole, ChecklistItem, ChecklistTemplate, ChecklistTemplateTask, EquipmentLoan, EquipmentTemplate, EquipmentTemplateItem, Incident, MediaEvent } from "@/lib/types";
-import { hasAccessRole, hasManagerAccess } from "@/lib/roles";
+import type { AppData, AppRole, ChecklistItem, ChecklistTemplate, ChecklistTemplateTask, EquipmentLoan, EquipmentTemplate, EquipmentTemplateItem, Incident, MediaEvent, SopContentBlock } from "@/lib/types";
+import { hasAccessRole, hasManagerAccess, primaryAccessRole } from "@/lib/roles";
 import { syncNewEquipmentToSheet } from "@/lib/google-sheets-equipment";
 import { hasChecklistTemplateNameConflict } from "@/lib/checklist-templates.mjs";
 import { CHECKLIST_PROGRAM_PHASES, normalizeChecklistProgramPhase, orderChecklistProgramPhases } from "@/lib/checklist-phases.mjs";
@@ -20,6 +20,14 @@ const eventSchema = z.object({
   livestream: z.boolean().default(false), recording: z.boolean().default(false), photography: z.boolean().default(false),
   publicInfo: z.string().max(1200).default(""), privateNotes: z.string().max(3000).default(""),
 });
+const calendarProgramSchema = z.object({
+  title: z.string().trim().min(2).max(120), weekday: z.coerce.number().int().min(0).max(6),
+  startTime: optionalEventTimeSchema, endTime: optionalEventTimeSchema,
+  timeZone: z.string().trim().min(1).max(80).default("America/New_York"),
+  venue: z.string().trim().max(120).default(""), description: z.string().trim().max(1000).default(""),
+});
+const updateCalendarProgramSchema = calendarProgramSchema.extend({ calendarProgramId: z.string().min(1) });
+const calendarProgramIdSchema = z.object({ calendarProgramId: z.string().min(1) });
 const checklistItemCreateSchema = z.object({ eventId: z.string().min(1), userId: z.string().min(1), label: z.string().trim().min(2).max(240), required: z.preprocess((value) => value === true || value === "true" || value === "on", z.boolean()), programPhase: z.enum(CHECKLIST_PROGRAM_PHASES).optional() });
 const checklistItemUpdateSchema = checklistItemCreateSchema.omit({ eventId: true, userId: true }).extend({ itemId: z.string().min(1) });
 const eventProgramPhaseSchema = z.object({ eventId: z.string().min(1), programPhase: z.enum(CHECKLIST_PROGRAM_PHASES) });
@@ -63,12 +71,24 @@ const timeAlarmSchema = z.object({
   if (values.scheduleMode === "countdown" && values.minutes === undefined) context.addIssue({ code: "custom", path: ["minutes"], message: "Choose how many minutes from now." });
 });
 const timeAlarmIdSchema = z.object({ alarmId: z.string().min(1) });
+const memberRolesSchema = z.object({ memberId: z.string().min(1), accessRoles: z.array(z.enum(["Administrator", "Director", "Videographer", "Video Switcher Operator", "Camera Operator", "PTZ Camera Operator", "Audio Operator", "Equipment Manager", "Video Operator", "Photography"])).min(1).max(10), customAccessRoles: z.array(z.string().trim().min(2).max(80)).max(30).default([]) }).refine((value) => new Set(value.accessRoles).size === value.accessRoles.length && new Set(value.customAccessRoles).size === value.customAccessRoles.length, "Choose each role once.");
+const productionRoleSchema = z.object({ id: z.string().uuid().optional(), name: z.string().trim().min(2).max(80), description: z.string().trim().max(600).default(""), active: z.boolean().default(true) });
+const appAccessRoleSchema = z.object({ id: z.string().uuid().optional(), name: z.string().trim().min(2).max(80), templateRole: z.enum(["Videographer", "Video Switcher Operator", "Camera Operator", "PTZ Camera Operator", "Audio Operator", "Equipment Manager", "Video Operator", "Photography"]), description: z.string().trim().max(600).default(""), active: z.boolean().default(true) });
+const eventMilestoneSchema = z.object({ eventId: z.string().min(1), milestone: z.enum(["started", "ended"]) });
 const sopAudienceSchema = z.object({ sopId: z.string().min(1), assignedUserIds: z.array(z.string().min(1)).max(100), availableToAll: z.boolean() });
-const sopContentBlockSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.enum(["title", "heading", "subheading", "body"]), text: z.string().trim().min(1).max(4000), fontSize: z.number().int().min(10).max(48).default(16) }),
-  z.object({ kind: z.literal("image"), path: z.string().max(500).optional(), dataUrl: z.string().startsWith("data:image/").max(3_000_000).optional(), alt: z.string().max(240).default("") }).refine((value) => Boolean(value.path) !== Boolean(value.dataUrl), "Each SOP image needs one uploaded photo."),
+const sopContentBlockSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.enum(["title", "heading", "subheading", "body"]), text: z.string().trim().min(1).max(10_000), fontSize: z.number().int().min(10).max(48).optional() }),
+  z.object({ type: z.literal("image"), path: z.string().min(1).max(1000), alt: z.string().max(180).default("") }),
 ]);
-const richSopSchema = z.object({ sopId: z.string().uuid().optional(), title: z.string().trim().min(3).max(120), category: z.string().trim().min(1).max(80), purpose: z.string().trim().max(2000).default(""), content: z.array(sopContentBlockSchema).min(1).max(200), assignedUserIds: z.array(z.string().min(1)).max(100).default([]), availableToAll: z.boolean().default(true) });
+const sopContentFieldsSchema = z.object({ title: z.string().trim().min(3).max(120), category: z.string().trim().min(1).max(80), summary: z.string().trim().min(10).max(3000), steps: z.array(z.string().trim().min(2).max(1000)).max(80).default([]), contentBlocks: z.array(sopContentBlockSchema).max(160).default([]), assignedUserIds: z.array(z.string().min(1)).max(100).default([]), availableToAll: z.boolean().default(true) });
+const validateSopContent = (values: z.infer<typeof sopContentFieldsSchema>, context: z.RefinementCtx) => {
+  if (!values.steps.length && !values.contentBlocks.some((block) => block.type !== "image" && block.text.trim())) context.addIssue({ code: "custom", path: ["contentBlocks"], message: "Add at least one instruction before saving." });
+};
+const sopContentCreateSchema = sopContentFieldsSchema.superRefine(validateSopContent);
+const sopContentUpdateSchema = sopContentFieldsSchema.extend({ sopId: z.string().min(1) }).superRefine(validateSopContent);
+const sopIdSchema = z.object({ sopId: z.string().min(1) });
+const assetImageSchema = z.object({ assetId: z.string().min(1), imagePath: z.preprocess((value) => value === "" ? null : value, z.string().max(11_000_000).nullable()) });
+const sopPhotosSchema = z.object({ sopId: z.string().min(1), photos: z.array(z.string().min(1).max(11_000_000)).max(8) });
 const defaultCategories: NonNullable<AppData["categories"]> = { equipment: ["Camera", "Audio", "Wiring", "Video", "Lighting", "Other"], sops: ["Production", "Audio", "Video", "Livestream & recording", "Equipment", "Operations", "Safety"], incidents: ["Equipment damage", "Audio issue", "Video issue", "Stream interruption", "Recording issue", "Network", "Other"], checklists: [...CHECKLIST_PROGRAM_PHASES], events: ["Happy", "Sad", "General"] };
 function checklistPhases(data: AppData) { return orderChecklistProgramPhases(data.categories?.checklists); }
 function validateChecklistPhase(data: AppData, phase: string) {
@@ -134,12 +154,18 @@ function validateTimezone(timeZone: string) {
 function audit(data: AppData, actorId: string, action: string, target: string, targetId: string) {
   addAudit(data, actorId, action, target, targetId);
 }
+function sopSteps(values: z.infer<typeof sopContentCreateSchema>) {
+  return values.steps.length ? values.steps : values.contentBlocks.filter((block) => block.type !== "image").map((block) => block.text.slice(0, 1000));
+}
+function storedSopBlocks(blocks: SopContentBlock[]) {
+  return blocks.map((block) => block.type === "image" ? { type: block.type, path: block.path, alt: block.alt ?? "" } : { type: block.type, text: block.text, fontSize: block.fontSize });
+}
 function addNotification(data: AppData, userId: string, title: string, detail: string, href: string, senderId?: string) {
   data.notifications.unshift({ id: id(), userId, senderId, title, detail, date: now(), read: false, href });
 }
 function logEventActivity(data: AppData, eventId: string, actorId: string, action: string, summary: string) {
   data.eventActivity ??= [];
-  data.eventActivity.unshift({ id: id(), eventId, actorId, action, summary, occurredAt: now() });
+  data.eventActivity.unshift({ id: id(), eventId, actorId, action, details: { summary }, createdAt: now() });
 }
 function logRunningProgramActivity(data: AppData, actorId: string, action: string, summary: string, eventId?: string) {
   const running = eventId
@@ -273,6 +299,32 @@ async function runDemo(action: string, payload: Record<string, unknown>, user: {
         }
         return { ok: true, triggered: due.length };
       }
+      case "clear_team_alarms": {
+        if (!hasAccessRole(user.accessRoles, user.role, "Administrator")) throw new AppError("Only an administrator can clear team alarms.", 403);
+        const timestamp = now();
+        let cleared = 0;
+        for (const alarm of data.timeAlarms ?? []) {
+          if (alarm.cancelledAt || alarm.completedAt) continue;
+          alarm.cancelledAt = timestamp;
+          cleared += 1;
+        }
+        audit(data, user.id, "Cleared active team alarms", "time_alarm", "team");
+        return { ok: true, cleared };
+      }
+      case "update_member_roles": {
+        if (!hasManagerAccess(user.accessRoles, user.role)) throw new AppError("Only an administrator or director can change app roles.", 403);
+        const values = record(memberRolesSchema, p);
+        const member = data.profiles.find((profile) => profile.id === values.memberId);
+        if (!member) throw new AppError("Team member not found.", 404);
+        const admin = hasAccessRole(user.accessRoles, user.role, "Administrator");
+        const memberIsAdmin = hasAccessRole(member.accessRoles, member.role, "Administrator");
+        if ((memberIsAdmin || values.accessRoles.includes("Administrator")) && !admin) throw new AppError("Only an administrator can change administrator access.", 403);
+        member.accessRoles = values.accessRoles;
+        member.customAccessRoles = values.customAccessRoles;
+        member.role = primaryAccessRole(values.accessRoles, member.role);
+        audit(data, user.id, "Updated team member app roles", "profile", member.id);
+        return { ok: true };
+      }
       case "add_category":
       case "delete_category": {
         const values = record(categorySchema, p);
@@ -306,14 +358,74 @@ async function runDemo(action: string, payload: Record<string, unknown>, user: {
       }
       case "set_event_response": {
         const assignmentId = String(p.assignmentId ?? "");
+        const eventId = String(p.eventId ?? "");
         const response = p.response;
-        if (!assignmentId || !["Accepted", "Declined"].includes(String(response))) throw new AppError("Choose whether you can attend.");
-        const assignment = data.assignments.find((item) => item.id === assignmentId && item.userId === user.id);
-        const event = assignment && data.events.find((item) => item.id === assignment.eventId);
-        if (!assignment || !event || event.status !== "Published") throw new AppError("Only your published event assignments can be updated.", 403);
-        assignment.response = response as "Accepted" | "Declined";
-        for (const manager of data.profiles.filter((profile) => profile.id !== user.id && hasManagerAccess(profile.accessRoles, profile.role))) notify(data, manager.id, "Event attendance response", `${data.profiles.find((profile) => profile.id === user.id)?.fullName ?? "A team member"} · ${event.title} · ${assignment.response}`, "events");
-        audit(data, user.id, `Responded ${assignment.response.toLowerCase()} to event`, "event_assignment", assignment.id);
+        if ((!assignmentId && !eventId) || !["Accepted", "Declined"].includes(String(response))) throw new AppError("Choose whether you can attend.");
+        const assignment = assignmentId ? data.assignments.find((item) => item.id === assignmentId && item.userId === user.id) : undefined;
+        const event = data.events.find((item) => item.id === (eventId || assignment?.eventId));
+        const profile = data.profiles.find((item) => item.id === user.id && item.active !== false);
+        if (!profile || !event || event.status !== "Published" || (assignmentId && !assignment)) throw new AppError("Only active crew can respond to a published event.", 403);
+        const nextResponse = response as "Accepted" | "Declined";
+        data.eventAttendance ??= [];
+        const existingResponse = data.eventAttendance.find((item) => item.eventId === event.id && item.userId === user.id);
+        if (existingResponse) { existingResponse.response = nextResponse; existingResponse.updatedAt = now(); }
+        else data.eventAttendance.push({ eventId: event.id, userId: user.id, response: nextResponse, updatedAt: now() });
+        if (assignment) assignment.response = nextResponse;
+        for (const manager of data.profiles.filter((profile) => profile.id !== user.id && hasManagerAccess(profile.accessRoles, profile.role))) notify(data, manager.id, "Event attendance response", `${data.profiles.find((profile) => profile.id === user.id)?.fullName ?? "A team member"} · ${event.title} · ${nextResponse}`, "events");
+        audit(data, user.id, `Responded ${nextResponse.toLowerCase()} to event`, "event_attendance", event.id);
+        return { ok: true };
+      }
+      case "set_event_milestone": {
+        if (!hasManagerAccess(user.accessRoles, user.role)) throw new AppError("Only an administrator or director can start or end a program.", 403);
+        const values = record(eventMilestoneSchema, p);
+        const event = data.events.find((item) => item.id === values.eventId);
+        if (!event) throw new AppError("Event not found.", 404);
+        if (values.milestone === "started") {
+          if (event.startedAt) throw new AppError("This program has already started.", 409);
+          if (["Completed", "Cancelled"].includes(event.status)) throw new AppError("Only an active event can be started.", 409);
+          event.startedAt = now();
+          data.eventActivity ??= [];
+          data.eventActivity.push({ id: id(), eventId: event.id, actorId: user.id, action: "Program started", details: { started_at: event.startedAt }, createdAt: event.startedAt });
+        } else {
+          if (!event.startedAt || event.endedAt) throw new AppError("Start this program before ending it.", 409);
+          event.endedAt = now();
+          event.status = "Completed";
+          data.eventActivity ??= [];
+          data.eventActivity.push({ id: id(), eventId: event.id, actorId: user.id, action: "Program ended", details: { ended_at: event.endedAt }, createdAt: event.endedAt });
+        }
+        const title = values.milestone === "started" ? "Program started" : "Program ended";
+        for (const profile of data.profiles.filter((person) => person.active !== false)) notify(data, profile.id, title, `${values.milestone === "started" ? "The program has started" : "The program has ended"}: ${event.title}`, "events");
+        audit(data, user.id, title, "event", event.id);
+        return { ok: true };
+      }
+      case "create_calendar_program": {
+        requireCapability(user.accessRoles ?? user.role, "manage_events");
+        const values = record(calendarProgramSchema, p);
+        validateTimezone(values.timeZone);
+        data.calendarPrograms ??= [];
+        const program = { id: id(), ...values, active: true };
+        data.calendarPrograms.push(program);
+        audit(data, user.id, "Created calendar-only program", "calendar_program", program.id);
+        return { ok: true, id: program.id };
+      }
+      case "update_calendar_program": {
+        requireCapability(user.accessRoles ?? user.role, "manage_events");
+        const values = record(updateCalendarProgramSchema, p);
+        validateTimezone(values.timeZone);
+        const program = (data.calendarPrograms ?? []).find((item) => item.id === values.calendarProgramId);
+        if (!program) throw new AppError("Calendar program not found.", 404);
+        Object.assign(program, { title: values.title, weekday: values.weekday, startTime: values.startTime, endTime: values.endTime, timeZone: values.timeZone, venue: values.venue, description: values.description });
+        audit(data, user.id, "Updated calendar-only program", "calendar_program", program.id);
+        return { ok: true };
+      }
+      case "delete_calendar_program": {
+        requireCapability(user.accessRoles ?? user.role, "manage_events");
+        const values = record(calendarProgramIdSchema, p);
+        data.calendarPrograms ??= [];
+        const index = data.calendarPrograms.findIndex((item) => item.id === values.calendarProgramId);
+        if (index < 0) throw new AppError("Calendar program not found.", 404);
+        const [program] = data.calendarPrograms.splice(index, 1);
+        audit(data, user.id, "Deleted calendar-only program", "calendar_program", program.id);
         return { ok: true };
       }
       case "set_event_program_phase": {
@@ -676,6 +788,16 @@ async function runDemo(action: string, payload: Record<string, unknown>, user: {
         audit(data, user.id, "Edited equipment record", "asset", asset.id);
         return { ok: true };
       }
+      case "set_asset_image": {
+        if (!hasAccessRole(user.accessRoles, user.role, "Administrator")) throw new AppError("Only an administrator can change equipment photos.", 403);
+        const values = record(assetImageSchema, p);
+        if (values.imagePath && !(values.imagePath.startsWith("data:image/jpeg;base64,") || values.imagePath.startsWith("data:image/png;base64,") || values.imagePath.startsWith("data:image/webp;base64,") || (values.imagePath.startsWith(`${user.id}/assets/`) && /\.(jpe?g|png|webp)$/i.test(values.imagePath)))) throw new AppError("Upload a supported image for this equipment item.");
+        const asset = data.assets.find((item) => item.id === values.assetId);
+        if (!asset) throw new AppError("Equipment record not found.", 404);
+        asset.imagePath = values.imagePath ?? undefined;
+        asset.imageUrl = values.imagePath?.startsWith("data:") ? values.imagePath : undefined;
+        return { ok: true };
+      }
       case "delete_asset": {
         requireCapability(user.accessRoles ?? user.role, "manage_equipment");
         const { assetId } = record(deleteAssetSchema, p);
@@ -833,40 +955,40 @@ async function runDemo(action: string, payload: Record<string, unknown>, user: {
       }
       case "create_sop": {
         requireCapability(user.accessRoles ?? user.role, "manage_sops");
-        const title = String(p.title ?? "").trim();
-        const category = String(p.category ?? "").trim();
-        const summary = String(p.summary ?? "").trim();
-        if (title.length < 3 || !category || summary.length < 10) throw new AppError("Add a title, category, and meaningful SOP purpose.");
-        const assignedUserIds = Array.isArray(p.assignedUserIds) ? p.assignedUserIds.filter((value): value is string => typeof value === "string") : [];
-        const sop = { id: id(), title: title.slice(0, 120), category, status: "Draft" as const, version: 1, summary, steps: ["Review this procedure with an authorized technical lead.", "Document verified steps for this role.", "Add a final check and escalation contact."], reviewRequired: true, updatedAt: now(), assignedUserIds, availableToAll: p.availableToAll === true || p.availableToAll === "on" };
+        const values = record(sopContentCreateSchema, p);
+        const sop = { id: id(), title: values.title, category: values.category, status: "Draft" as const, version: 1, summary: values.summary, steps: sopSteps(values), contentBlocks: values.contentBlocks, reviewRequired: true, updatedAt: now(), assignedUserIds: values.assignedUserIds, availableToAll: values.availableToAll };
         data.sops.unshift(sop);
         audit(data, user.id, "Created SOP draft", "sop", sop.id);
         return { ok: true, id: sop.id };
       }
-      case "save_rich_sop": {
-        if (!hasManagerAccess(user.accessRoles, user.role)) throw new AppError("Only an administrator or director can edit SOPs.", 403);
-        const values = record(richSopSchema, p);
-        const existing = values.sopId ? data.sops.find((item) => item.id === values.sopId) : undefined;
-        if (values.sopId && !existing) throw new AppError("SOP not found.", 404);
-        if (values.content.some((block) => block.kind === "image" && !block.dataUrl)) throw new AppError("In demo mode, choose the image again before saving.");
-        const textBlocks = values.content.filter((block) => block.kind !== "image");
-        if (!textBlocks.length) throw new AppError("Add at least one text instruction.");
-        if (existing) {
-          existing.title = values.title; existing.category = values.category; existing.summary = values.purpose;
-          existing.contentBlocks = values.content as AppData["sops"][number]["contentBlocks"];
-          existing.assignedUserIds = values.assignedUserIds; existing.availableToAll = values.availableToAll;
-          existing.steps = textBlocks.map((block) => block.text); existing.status = "Draft"; existing.reviewRequired = true; existing.version += 1; existing.updatedAt = now();
-          audit(data, user.id, "Edited SOP draft", "sop", existing.id);
-          return { ok: true, id: existing.id };
-        }
-        const sop = { id: id(), title: values.title, category: values.category, status: "Draft" as const, version: 1, summary: values.purpose, steps: textBlocks.map((block) => block.text), contentBlocks: values.content as AppData["sops"][number]["contentBlocks"], reviewRequired: true, updatedAt: now(), assignedUserIds: values.assignedUserIds, availableToAll: values.availableToAll };
-        data.sops.unshift(sop); audit(data, user.id, "Created SOP draft", "sop", sop.id); return { ok: true, id: sop.id };
+      case "update_sop_content": {
+        requireCapability(user.accessRoles ?? user.role, "manage_sops");
+        const values = record(sopContentUpdateSchema, p);
+        const sop = data.sops.find((item) => item.id === values.sopId);
+        if (!sop) throw new AppError("SOP not found.", 404);
+        Object.assign(sop, { title: values.title, category: values.category, summary: values.summary, steps: sopSteps(values), contentBlocks: values.contentBlocks, version: sop.version + 1, status: "Draft" as const, reviewRequired: true, updatedAt: now(), assignedUserIds: values.assignedUserIds, availableToAll: values.availableToAll });
+        audit(data, user.id, "Revised SOP draft", "sop", sop.id);
+        return { ok: true };
       }
       case "delete_sop": {
-        if (!hasManagerAccess(user.accessRoles, user.role)) throw new AppError("Only an administrator or director can delete SOPs.", 403);
-        const index = data.sops.findIndex((item) => item.id === String(p.sopId ?? ""));
+        requireCapability(user.accessRoles ?? user.role, "manage_sops");
+        const values = record(sopIdSchema, p);
+        const index = data.sops.findIndex((item) => item.id === values.sopId);
         if (index < 0) throw new AppError("SOP not found.", 404);
-        const [removed] = data.sops.splice(index, 1); audit(data, user.id, "Deleted SOP", "sop", removed.id); return { ok: true };
+        const [sop] = data.sops.splice(index, 1);
+        audit(data, user.id, "Deleted SOP", "sop", sop.id);
+        return { ok: true };
+      }
+      case "set_sop_photos": {
+        requireCapability(user.accessRoles ?? user.role, "manage_sops");
+        const values = record(sopPhotosSchema, p);
+        const sop = data.sops.find((item) => item.id === values.sopId);
+        if (!sop) throw new AppError("SOP not found.", 404);
+        if (values.photos.some((photo) => !photo.startsWith("data:image/") && !photo.startsWith(`${user.id}/sops/`))) throw new AppError("Upload SOP photos from your account before saving.");
+        sop.photos = values.photos.map((path) => ({ path, url: path }));
+        sop.updatedAt = now();
+        audit(data, user.id, "Updated SOP photos", "sop", sop.id);
+        return { ok: true };
       }
       case "update_sop_audience": {
         requireCapability(user.accessRoles ?? user.role, "manage_sops");
@@ -965,6 +1087,64 @@ async function runSupabase(action: string, payload: Record<string, unknown>, use
       const { data, error } = await supabase.rpc("process_due_time_alarms");
       fail(error); return { ok: true, triggered: Number(data ?? 0) };
     }
+    case "clear_team_alarms": {
+      if (!hasAccessRole(user.accessRoles, user.role, "Administrator")) throw new AppError("Only an administrator can clear team alarms.", 403);
+      const { data, error } = await supabase.from("time_alarms").update({ cancelled_at: now() }).is("cancelled_at", null).is("completed_at", null).select("id");
+      fail(error); return { ok: true, cleared: data?.length ?? 0 };
+    }
+    case "save_production_role": {
+      if (!hasAccessRole(user.accessRoles, user.role, "Administrator")) throw new AppError("Only an administrator can manage production roles.", 403);
+      const values = record(productionRoleSchema, p);
+      const query = values.id
+        ? supabase.from("role_definitions").update({ name: values.name, description: values.description, active: values.active }).eq("id", values.id)
+        : supabase.from("role_definitions").insert({ name: values.name, description: values.description, active: values.active });
+      const { error } = await query;
+      fail(error);
+      await supabase.from("audit_logs").insert({ actor_id: user.id, action: values.id ? "Updated production role" : "Added production role", target_type: "role_definition", target_id: values.id ?? values.name, metadata: { name: values.name, active: values.active } });
+      return { ok: true };
+    }
+    case "save_app_access_role": {
+      if (!hasAccessRole(user.accessRoles, user.role, "Administrator")) throw new AppError("Only an administrator can manage app access roles.", 403);
+      const values = record(appAccessRoleSchema, p);
+      if (["Administrator", "Director", "Videographer", "Video Switcher Operator", "Camera Operator", "PTZ Camera Operator", "Audio Operator", "Equipment Manager", "Video Operator", "Photography"].includes(values.name)) throw new AppError("Choose a name that is different from the built-in app roles.");
+      if (values.id) {
+        const { data: currentRole, error: currentRoleError } = await supabase.from("app_access_role_definitions").select("template_role").eq("id", values.id).maybeSingle();
+        fail(currentRoleError);
+        if (!currentRole) throw new AppError("That app role was not found.", 404);
+        if (currentRole.template_role !== values.templateRole) {
+          const { count, error: usageError } = await supabase.from("profiles").select("id", { count: "exact", head: true }).contains("custom_access_roles", [values.id]);
+          fail(usageError);
+          if ((count ?? 0) > 0) throw new AppError("Move team members off this role before changing its permission preset.");
+        }
+      }
+      const query = values.id
+        ? supabase.from("app_access_role_definitions").update({ name: values.name, template_role: values.templateRole, description: values.description, active: values.active }).eq("id", values.id)
+        : supabase.from("app_access_role_definitions").insert({ name: values.name, template_role: values.templateRole, description: values.description, active: values.active });
+      const { error } = await query;
+      fail(error);
+      await supabase.from("audit_logs").insert({ actor_id: user.id, action: values.id ? "Updated app access role" : "Added app access role", target_type: "app_access_role", target_id: values.id ?? values.name, metadata: { name: values.name, template_role: values.templateRole, active: values.active } });
+      return { ok: true };
+    }
+    case "update_member_roles": {
+      if (!hasManagerAccess(user.accessRoles, user.role)) throw new AppError("Only an administrator or director can change app roles.", 403);
+      const values = record(memberRolesSchema, p);
+      const { data: current, error: currentError } = await supabase.from("profiles").select("id,role,access_roles,custom_access_roles").eq("id", values.memberId).maybeSingle();
+      fail(currentError);
+      if (!current) throw new AppError("Team member not found.", 404);
+      const currentRoles = (current.access_roles as AppRole[] | null) ?? [current.role as AppRole];
+      const previousCustomRoles = (current.custom_access_roles as string[] | null) ?? [];
+      const admin = hasAccessRole(user.accessRoles, user.role, "Administrator");
+      if ((currentRoles.includes("Administrator") || values.accessRoles.includes("Administrator")) && !admin) throw new AppError("Only an administrator can change administrator access.", 403);
+      const customRoleResult = values.customAccessRoles.length
+        ? await supabase.from("app_access_role_definitions").select("id,template_role,active").in("id", values.customAccessRoles)
+        : { data: [], error: null };
+      fail(customRoleResult.error);
+      const customRoleRows = (customRoleResult.data ?? []) as { id: string; template_role: AppRole; active: boolean }[];
+      if (customRoleRows.length !== values.customAccessRoles.length || customRoleRows.some((role) => !role.active && !previousCustomRoles.includes(role.id))) throw new AppError("One of these app access roles is no longer available. Refresh and choose active roles.");
+      const effectiveRoles = [...new Set([...values.accessRoles, ...customRoleRows.map((role) => role.template_role)])];
+      const { data, error } = await supabase.from("profiles").update({ access_roles: effectiveRoles, custom_access_roles: values.customAccessRoles, role: primaryAccessRole(effectiveRoles, "Videographer") }).eq("id", values.memberId).select("id").maybeSingle();
+      fail(error); if (!data) throw new AppError("The role change was blocked by account permissions.", 403); return { ok: true };
+    }
     case "add_category":
     case "delete_category": {
       const values = record(categorySchema, p);
@@ -993,11 +1173,41 @@ async function runSupabase(action: string, payload: Record<string, unknown>, use
     }
     case "set_event_response": {
       const assignmentId = String(p.assignmentId ?? "");
+      const eventId = String(p.eventId ?? "");
       if (!["Accepted", "Declined"].includes(String(p.response))) throw new AppError("Choose whether you can attend.");
-      const { data, error } = await supabase.rpc("respond_to_event_assignment", { p_assignment_id: assignmentId, p_response: p.response });
+      if (!eventId && !assignmentId) throw new AppError("Choose an event.");
+      const { data, error } = eventId
+        ? await supabase.rpc("respond_to_event", { p_event_id: eventId, p_response: p.response })
+        : await supabase.rpc("respond_to_event_assignment", { p_assignment_id: assignmentId, p_response: p.response });
       fail(error);
-      if (!data) throw new AppError("Only your published event assignments can be updated.", 403);
+      if (!data) throw new AppError("Only active crew can respond to a published event.", 403);
       return { ok: true };
+    }
+    case "set_event_milestone": {
+      if (!hasManagerAccess(user.accessRoles, user.role)) throw new AppError("Only an administrator or director can start or end a program.", 403);
+      const values = record(eventMilestoneSchema, p);
+      const { data, error } = await supabase.rpc("record_event_milestone", { p_event_id: values.eventId, p_milestone: values.milestone });
+      fail(error); if (!data) throw new AppError("The program milestone could not be recorded.", 400); return { ok: true };
+    }
+    case "create_calendar_program": {
+      requireCapability(user.accessRoles ?? user.role, "manage_events");
+      const values = record(calendarProgramSchema, p);
+      validateTimezone(values.timeZone);
+      const { data, error } = await supabase.from("calendar_programs").insert({ title: values.title, weekday: values.weekday, start_time: values.startTime || null, end_time: values.endTime || null, time_zone: values.timeZone, venue: values.venue, description: values.description, created_by: user.id }).select("id").single();
+      fail(error); return { ok: true, id: data?.id };
+    }
+    case "update_calendar_program": {
+      requireCapability(user.accessRoles ?? user.role, "manage_events");
+      const values = record(updateCalendarProgramSchema, p);
+      validateTimezone(values.timeZone);
+      const { data, error } = await supabase.from("calendar_programs").update({ title: values.title, weekday: values.weekday, start_time: values.startTime || null, end_time: values.endTime || null, time_zone: values.timeZone, venue: values.venue, description: values.description, updated_at: now() }).eq("id", values.calendarProgramId).select("id").maybeSingle();
+      fail(error); if (!data) throw new AppError("Calendar program not found.", 404); return { ok: true };
+    }
+    case "delete_calendar_program": {
+      requireCapability(user.accessRoles ?? user.role, "manage_events");
+      const values = record(calendarProgramIdSchema, p);
+      const { data, error } = await supabase.from("calendar_programs").delete().eq("id", values.calendarProgramId).select("id").maybeSingle();
+      fail(error); if (!data) throw new AppError("Calendar program not found.", 404); return { ok: true };
     }
     case "set_event_program_phase": {
       requireCapability(user.accessRoles ?? user.role, "manage_events");
@@ -1150,6 +1360,17 @@ async function runSupabase(action: string, payload: Record<string, unknown>, use
       const { error } = await supabase.from("equipment_assets").update({ asset_code: values.assetCode, name: values.name, category: values.category, storage_location: values.location, model: values.model, serial_number: values.serial, quantity: values.quantity, condition: values.condition, status: status as AppData["assets"][number]["status"], notes: values.notes }).eq("id", values.assetId);
       fail(error); return { ok: true };
     }
+    case "set_asset_image": {
+      if (!hasAccessRole(user.accessRoles, user.role, "Administrator")) throw new AppError("Only an administrator can change equipment photos.", 403);
+      const values = record(assetImageSchema, p);
+      if (values.imagePath && (!values.imagePath.startsWith(`${user.id}/assets/`) || !/\.(jpe?g|png|webp)$/i.test(values.imagePath))) throw new AppError("Upload a supported image for this equipment item.");
+      const { data: current, error: currentError } = await supabase.from("equipment_assets").select("id,image_path").eq("id", values.assetId).maybeSingle();
+      fail(currentError); if (!current) throw new AppError("Equipment record not found.", 404);
+      const { error } = await supabase.from("equipment_assets").update({ image_path: values.imagePath }).eq("id", values.assetId);
+      fail(error);
+      if (current.image_path && current.image_path !== values.imagePath) await supabase.storage.from("crew-media").remove([current.image_path]);
+      return { ok: true };
+    }
     case "delete_asset": {
       requireCapability(user.accessRoles ?? user.role, "manage_equipment");
       const { assetId } = record(deleteAssetSchema, p);
@@ -1255,38 +1476,61 @@ async function runSupabase(action: string, payload: Record<string, unknown>, use
     }
     case "create_sop": {
       requireCapability(user.accessRoles ?? user.role, "manage_sops");
-      const title = String(p.title ?? "").trim(); const category = String(p.category ?? "").trim(); const summary = String(p.summary ?? "").trim();
-      if (title.length < 3 || !category || summary.length < 10) throw new AppError("Add a title, category, and meaningful SOP purpose.");
-      const assignedUserIds = Array.isArray(p.assignedUserIds) ? p.assignedUserIds.filter((value): value is string => typeof value === "string") : [];
-      const availableToAll = p.availableToAll === true || p.availableToAll === "on";
-      const { data, error } = await supabase.rpc("create_sop_draft", { p_title: title, p_category: category, p_purpose: summary, p_steps: ["Review with an authorized technical lead."] });
+      const values = record(sopContentCreateSchema, p);
+      if (values.contentBlocks.some((block) => block.type === "image" && !block.path.startsWith(`${user.id}/sops/`))) throw new AppError("Add inline SOP images from your account using the image button.");
+      const { data, error } = await supabase.rpc("create_sop_draft", { p_title: values.title, p_category: values.category, p_purpose: values.summary, p_steps: sopSteps(values) });
       fail(error);
-      const { error: assignmentError } = await supabase.from("sops").update({ assigned_user_ids: assignedUserIds, available_to_all: availableToAll }).eq("id", data);
+      const { data: created, error: createdError } = await supabase.from("sops").select("current_version_id").eq("id", data).single();
+      fail(createdError);
+      if (created?.current_version_id && values.contentBlocks.length) {
+        const { error: blocksError } = await supabase.from("sop_versions").update({ content_blocks: storedSopBlocks(values.contentBlocks) }).eq("id", created.current_version_id);
+        fail(blocksError);
+      }
+      const { error: assignmentError } = await supabase.from("sops").update({ assigned_user_ids: values.assignedUserIds, available_to_all: values.availableToAll }).eq("id", data);
       fail(assignmentError); return { ok: true, id: data };
     }
-    case "save_rich_sop": {
-      if (!hasManagerAccess(user.accessRoles, user.role)) throw new AppError("Only an administrator or director can edit SOPs.", 403);
-      const values = record(richSopSchema, p);
-      const imagePaths = values.content.flatMap((block) => block.kind === "image" && block.path ? [block.path] : []);
-      if (values.content.some((block) => block.kind === "image" && (!block.path || block.dataUrl || !block.path.includes("/sops/")))) throw new AppError("SOP images must be uploaded before saving.", 403);
-      const otherOwnerPaths = imagePaths.filter((path) => !path.startsWith(`${user.id}/sops/`));
-      if (otherOwnerPaths.length) {
-        if (!values.sopId) throw new AppError("New SOP images must be uploaded from this account.", 403);
-        const { data: currentSop, error: currentSopError } = await supabase.from("sops").select("photos").eq("id", values.sopId).maybeSingle();
-        fail(currentSopError);
-        if (!currentSop || otherOwnerPaths.some((path) => !(currentSop.photos ?? []).includes(path))) throw new AppError("SOP images must be uploaded by your account or already belong to this SOP.", 403);
-      }
-      if (!values.content.some((block) => block.kind !== "image")) throw new AppError("Add at least one text instruction.");
-      const { data, error } = await supabase.rpc("save_rich_sop_draft", { p_sop_id: values.sopId ?? null, p_title: values.title, p_category: values.category, p_purpose: values.purpose, p_content: values.content });
+    case "update_sop_content": {
+      requireCapability(user.accessRoles ?? user.role, "manage_sops");
+      const values = record(sopContentUpdateSchema, p);
+      const { data: existingSop, error: existingSopError } = await supabase.from("sops").select("current_version_id").eq("id", values.sopId).maybeSingle();
+      fail(existingSopError);
+      if (!existingSop) throw new AppError("SOP not found.", 404);
+      const { data: previousVersion, error: previousVersionError } = existingSop.current_version_id
+        ? await supabase.from("sop_versions").select("content_blocks").eq("id", existingSop.current_version_id).maybeSingle()
+        : { data: null, error: null };
+      fail(previousVersionError);
+      const previouslySavedPaths = new Set((Array.isArray(previousVersion?.content_blocks) ? previousVersion.content_blocks : []).filter((block: { type?: string; path?: string }) => block.type === "image" && typeof block.path === "string").map((block: { path: string }) => block.path));
+      if (values.contentBlocks.some((block) => block.type === "image" && !block.path.startsWith(`${user.id}/sops/`) && !previouslySavedPaths.has(block.path))) throw new AppError("Add new inline SOP images from your account using the image button.");
+      const { error } = await supabase.rpc("update_sop_content", { p_sop_id: values.sopId, p_title: values.title, p_category: values.category, p_purpose: values.summary, p_steps: sopSteps(values) });
       fail(error);
-      const { error: audienceError } = await supabase.from("sops").update({ assigned_user_ids: values.assignedUserIds, available_to_all: values.availableToAll }).eq("id", data);
-      fail(audienceError); return { ok: true, id: data };
+      const { data: updatedSop, error: updatedSopError } = await supabase.from("sops").select("current_version_id").eq("id", values.sopId).single();
+      fail(updatedSopError);
+      if (updatedSop?.current_version_id && values.contentBlocks.length) {
+        const { error: blocksError } = await supabase.from("sop_versions").update({ content_blocks: storedSopBlocks(values.contentBlocks) }).eq("id", updatedSop.current_version_id);
+        fail(blocksError);
+      }
+      const { error: audienceError } = await supabase.from("sops").update({ assigned_user_ids: values.assignedUserIds, available_to_all: values.availableToAll }).eq("id", values.sopId);
+      fail(audienceError); return { ok: true };
     }
     case "delete_sop": {
-      if (!hasManagerAccess(user.accessRoles, user.role)) throw new AppError("Only an administrator or director can delete SOPs.", 403);
-      const { sopId } = z.object({ sopId: z.string().uuid() }).parse(p);
-      const { error } = await supabase.rpc("delete_sop", { p_sop_id: sopId });
+      requireCapability(user.accessRoles ?? user.role, "manage_sops");
+      const values = record(sopIdSchema, p);
+      const { error } = await supabase.rpc("delete_sop", { p_sop_id: values.sopId });
       fail(error); return { ok: true };
+    }
+    case "set_sop_photos": {
+      requireCapability(user.accessRoles ?? user.role, "manage_sops");
+      const values = record(sopPhotosSchema, p);
+      const { data: current, error: currentError } = await supabase.from("sops").select("id,photos").eq("id", values.sopId).maybeSingle();
+      fail(currentError);
+      if (!current) throw new AppError("SOP not found.", 404);
+      const previousPhotos = (current.photos ?? []) as string[];
+      if (values.photos.some((photo) => !previousPhotos.includes(photo) && !photo.startsWith(`${user.id}/sops/`))) throw new AppError("Upload SOP photos from your account before saving.");
+      const { error } = await supabase.from("sops").update({ photos: values.photos }).eq("id", values.sopId);
+      fail(error);
+      const removedPhotos = previousPhotos.filter((photo) => !values.photos.includes(photo));
+      if (removedPhotos.length) await supabase.storage.from("crew-media").remove(removedPhotos);
+      return { ok: true };
     }
     case "update_sop_audience": {
       requireCapability(user.accessRoles ?? user.role, "manage_sops");

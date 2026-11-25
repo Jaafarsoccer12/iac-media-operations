@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { randomBytes, scryptSync } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -62,6 +63,18 @@ async function action(cookie, actionName, payload = {}) {
   return request("/api/operations", { method: "POST", cookie, body: { action: actionName, payload } });
 }
 
+async function uploadMedia(cookie, kind, name, type) {
+  const form = new FormData();
+  form.set("kind", kind);
+  form.set("file", new File([new Uint8Array([1, 2, 3, 4])], name, { type }));
+  const response = await fetch(`${baseUrl}/api/media`, { method: "POST", headers: { Cookie: cookie }, body: form });
+  const text = await response.text();
+  let json;
+  try { json = JSON.parse(text); }
+  catch { throw new Error(`POST /api/media returned HTTP ${response.status} without JSON: ${text.slice(0, 400)}\n${startupOutput}`); }
+  return { response, json };
+}
+
 function dateIn(days) { return new Date(Date.now() + days * 86400000).toISOString().slice(0, 10); }
 
 function writeTemporaryAccounts() {
@@ -73,13 +86,16 @@ function writeTemporaryAccounts() {
 }
 
 function createIsolatedTestWorkspace() {
-  testWorkspaceDirectory = mkdtempSync(path.join(projectRoot, ".test-iac-media-app-"));
+  // Keep the test copy outside the source checkout so Next's watcher cannot
+  // mistake the parent repository for a monorepo and exhaust macOS file handles.
+  testWorkspaceDirectory = mkdtempSync(path.join(tmpdir(), "test-iac-media-app-"));
   const excluded = new Set([".next", ".local", ".git", "node_modules", ".codex", ".agents"]);
   for (const entry of readdirSync(projectRoot)) {
     const name = entry.toLowerCase();
     if (excluded.has(name) || name.startsWith(".test-iac-media-app-") || name === ".env" || name.startsWith(".env.")) continue;
     cpSync(path.join(projectRoot, entry), path.join(testWorkspaceDirectory, entry), { recursive: true });
   }
+  symlinkSync(path.join(projectRoot, "node_modules"), path.join(testWorkspaceDirectory, "node_modules"), "dir");
 }
 
 before(async () => {
@@ -90,7 +106,9 @@ before(async () => {
   const port = await freePort();
   baseUrl = `http://127.0.0.1:${port}`;
   const nextCli = path.join(projectRoot, "node_modules", "next", "dist", "bin", "next");
-  server = spawn(process.execPath, [nextCli, "dev", "--hostname", "127.0.0.1", "--port", String(port)], {
+  // The CI/macOS sandbox may not allow Turbopack's filesystem event stream.
+  // Webpack dev mode keeps these API integration tests deterministic there.
+  server = spawn(process.execPath, [nextCli, "dev", "--webpack", "--hostname", "127.0.0.1", "--port", String(port)], {
     cwd: testWorkspaceDirectory,
     env: {
       ...process.env,
@@ -99,6 +117,8 @@ before(async () => {
       DEMO_SESSION_SECRET: "integration-test-secret-keep-local",
       IAC_DEMO_DATA_PATH: path.join(dataDirectory, "operations.json"),
       NEXT_TELEMETRY_DISABLED: "1",
+      WATCHPACK_POLLING: "true",
+      CHOKIDAR_USEPOLLING: "1",
     },
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
@@ -137,9 +157,9 @@ after(async () => {
     await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 10000))]);
   }
   if (testWorkspaceDirectory) {
-    const tempRoot = `${path.resolve(projectRoot)}${path.sep}`.toLowerCase();
+    const tempRoot = `${path.resolve(tmpdir())}${path.sep}`.toLowerCase();
     const target = path.resolve(testWorkspaceDirectory).toLowerCase();
-    if (target.startsWith(tempRoot) && path.basename(target).startsWith(".test-iac-media-app-")) rmSync(testWorkspaceDirectory, { recursive: true, force: true });
+    if (target.startsWith(tempRoot) && path.basename(target).startsWith("test-iac-media-app-")) rmSync(testWorkspaceDirectory, { recursive: true, force: true });
   }
 });
 
@@ -160,7 +180,7 @@ test("sign-in and protected API access use the current demo action and roles", a
   assert.equal(denied.response.status, 403);
 });
 
-test("the administrator can publish an event and crew can respond only to their own assignment", async () => {
+test("published events show shared attendance and let active crew respond without an assignment", async () => {
   const eventInput = {
     title: "Integration Test Program", category: "General", date: dateIn(21), startTime: "18:00", endTime: "20:00",
     setupTime: "16:30", timeZone: "America/New_York", venue: "Test Hall", leadId: "demo-admin",
@@ -180,8 +200,119 @@ test("the administrator can publish an event and crew can respond only to their 
 
   const accepted = await action(cookies["demo-naqi"], "set_event_response", { assignmentId: assignment.id, response: "Accepted" });
   assert.equal(accepted.response.status, 200, accepted.json.error);
+  const declined = await action(cookies["demo-zayn"], "set_event_response", { eventId, response: "Declined" });
+  assert.equal(declined.response.status, 200, declined.json.error);
+
+  const visibleAttendance = await request("/api/bootstrap", { cookie: cookies["demo-ameen"] });
+  assert.ok(visibleAttendance.json.data.eventAttendance.some((entry) => entry.eventId === eventId && entry.userId === "demo-naqi" && entry.response === "Accepted"));
+  assert.ok(visibleAttendance.json.data.eventAttendance.some((entry) => entry.eventId === eventId && entry.userId === "demo-zayn" && entry.response === "Declined"));
+
   const someoneElses = await action(cookies["demo-zayn"], "set_event_response", { assignmentId: assignment.id, response: "Accepted" });
   assert.equal(someoneElses.response.status, 403);
+});
+
+test("calendar mini-programs stay separate from the event list", async () => {
+  const created = await action(cookies["demo-admin"], "create_calendar_program", {
+    title: "Integration Test Mini Program", weekday: 2, timeZone: "America/New_York", venue: "Test Room", description: "Calendar-only test schedule.",
+  });
+  assert.equal(created.response.status, 200, created.json.error);
+
+  const updated = await action(cookies["demo-admin"], "update_calendar_program", {
+    calendarProgramId: created.json.id, title: "Updated Test Mini Program", weekday: 4,
+    timeZone: "America/New_York", venue: "Test Room", description: "Updated calendar-only schedule.",
+  });
+  assert.equal(updated.response.status, 200, updated.json.error);
+
+  const { json } = await request("/api/bootstrap", { cookie: cookies["demo-naqi"] });
+  assert.ok(json.data.calendarPrograms.some((program) => program.id === created.json.id && program.title === "Updated Test Mini Program"));
+  assert.ok(!json.data.events.some((event) => event.id === created.json.id), "mini programs are not returned as attendance events");
+
+  const removed = await action(cookies["demo-admin"], "delete_calendar_program", { calendarProgramId: created.json.id });
+  assert.equal(removed.response.status, 200, removed.json.error);
+});
+
+test("SOPs can be revised, illustrated, and deleted by management", async () => {
+  const created = await action(cookies["demo-admin"], "create_sop", {
+    title: "Integration Test SOP", category: "Video", summary: "Temporary SOP for the API integration suite.",
+    steps: ["Check the camera signal."], availableToAll: true, assignedUserIds: [],
+  });
+  assert.equal(created.response.status, 200, created.json.error);
+
+  const revised = await action(cookies["demo-admin"], "update_sop_content", {
+    sopId: created.json.id, title: "Revised Integration Test SOP", category: "Video", summary: "Updated temporary SOP instructions for this integration suite.",
+    steps: ["Check the camera signal.", "Confirm the recording path."], availableToAll: true, assignedUserIds: [],
+  });
+  assert.equal(revised.response.status, 200, revised.json.error);
+
+  const photoPath = "data:image/png;base64,AQIDBA==";
+  const photos = await action(cookies["demo-admin"], "set_sop_photos", { sopId: created.json.id, photos: [photoPath] });
+  assert.equal(photos.response.status, 200, photos.json.error);
+  const { json } = await request("/api/bootstrap", { cookie: cookies["demo-admin"] });
+  const sop = json.data.sops.find((entry) => entry.id === created.json.id);
+  assert.equal(sop.title, "Revised Integration Test SOP");
+  assert.deepEqual(sop.steps, ["Check the camera signal.", "Confirm the recording path."]);
+  assert.equal(sop.photos[0].path, photoPath);
+
+  const removed = await action(cookies["demo-admin"], "delete_sop", { sopId: created.json.id });
+  assert.equal(removed.response.status, 200, removed.json.error);
+  const afterDelete = await request("/api/bootstrap", { cookie: cookies["demo-admin"] });
+  assert.ok(!afterDelete.json.data.sops.some((entry) => entry.id === created.json.id));
+});
+
+test("crew chat accepts a media attachment and returns it in the group conversation", async () => {
+  const uploaded = await uploadMedia(cookies["demo-naqi"], "chat", "test-video.mp4", "video/mp4");
+  assert.equal(uploaded.response.status, 200, uploaded.json.error);
+
+  const sent = await request("/api/chat", {
+    method: "POST", cookie: cookies["demo-naqi"],
+    body: { conversationType: "all", body: "Integration test video", attachments: [{ path: uploaded.json.path, name: uploaded.json.name, mimeType: uploaded.json.mimeType, size: uploaded.json.size }] },
+  });
+  assert.equal(sent.response.status, 200, sent.json.error);
+
+  const conversation = await request("/api/chat?conversationType=all", { cookie: cookies["demo-zayn"] });
+  const message = conversation.json.messages.find((entry) => entry.id === sent.json.message.id);
+  assert.equal(message.attachments[0].mimeType, "video/mp4");
+  assert.equal(message.attachments[0].url, uploaded.json.path);
+});
+
+test("crew chat supports @mentions, per-person unread counts, read receipts, and own-message edits", async () => {
+  const mentioned = await request("/api/chat", {
+    method: "POST", cookie: cookies["demo-naqi"],
+    body: { conversationType: "all", body: "Please check this, @Video Operator", mentionIds: ["demo-zayn"], attachments: [] },
+  });
+  assert.equal(mentioned.response.status, 200, mentioned.json.error);
+  assert.deepEqual(mentioned.json.message.mentions, ["demo-zayn"]);
+  const zaynNotifications = await request("/api/bootstrap", { cookie: cookies["demo-zayn"] });
+  assert.ok(zaynNotifications.json.data.notifications.some((item) => item.title === "You were mentioned in crew chat"));
+
+  const direct = await request("/api/chat", {
+    method: "POST", cookie: cookies["demo-naqi"],
+    body: { conversationType: "direct", recipientId: "demo-zayn", body: "I will send the camera notes shortly.", attachments: [] },
+  });
+  assert.equal(direct.response.status, 200, direct.json.error);
+
+  const unread = await request("/api/chat?summary=1", { cookie: cookies["demo-zayn"] });
+  assert.equal(unread.json.unreadByMember["demo-naqi"], 1);
+
+  const viewed = await request("/api/chat?conversationType=direct&recipientId=demo-naqi", { cookie: cookies["demo-zayn"] });
+  assert.equal(viewed.response.status, 200, viewed.json.error);
+  const read = await request("/api/chat?conversationType=direct&recipientId=demo-zayn", { cookie: cookies["demo-naqi"] });
+  const directMessage = read.json.messages.find((item) => item.id === direct.json.message.id);
+  assert.ok(directMessage.readBy.some((receipt) => receipt.userId === "demo-zayn"));
+
+  const edited = await request("/api/chat", {
+    method: "PATCH", cookie: cookies["demo-naqi"],
+    body: { messageId: direct.json.message.id, body: "Correction: I will send the updated camera notes shortly.", mentionIds: [] },
+  });
+  assert.equal(edited.response.status, 200, edited.json.error);
+  assert.equal(edited.json.message.editedAt.length > 0, true);
+  assert.equal(edited.json.message.body, "Correction: I will send the updated camera notes shortly.");
+
+  const forbiddenEdit = await request("/api/chat", {
+    method: "PATCH", cookie: cookies["demo-zayn"],
+    body: { messageId: direct.json.message.id, body: "I cannot change Naqi's message.", mentionIds: [] },
+  });
+  assert.equal(forbiddenEdit.response.status, 403);
 });
 
 test("checklists are visible to the assigned person and managers only", async () => {
@@ -223,6 +354,15 @@ test("equipment manager controls equipment while borrowers see only their own lo
   });
   assert.equal(created.response.status, 200, created.json.error);
 
+  const managerUpload = await uploadMedia(cookies["demo-ameen"], "asset", "unauthorized-photo.jpg", "image/jpeg");
+  assert.equal(managerUpload.response.status, 403);
+  const managerUpdate = await action(cookies["demo-ameen"], "set_asset_image", { assetId: created.json.id, imagePath: "data:image/jpeg;base64,AQIDBA==" });
+  assert.equal(managerUpdate.response.status, 403);
+  const adminUpload = await uploadMedia(cookies["demo-admin"], "asset", "authorized-photo.jpg", "image/jpeg");
+  assert.equal(adminUpload.response.status, 200, adminUpload.json.error);
+  const adminUpdate = await action(cookies["demo-admin"], "set_asset_image", { assetId: created.json.id, imagePath: adminUpload.json.path });
+  assert.equal(adminUpdate.response.status, 200, adminUpdate.json.error);
+
   const denied = await action(cookies["demo-naqi"], "update_asset", {
     assetId: created.json.id, assetCode: "IAC-TEST-001", name: "Unauthorized edit", category: "Camera", location: "Test room",
     model: "Test model", serial: "TEST-001", condition: "Good", notes: "",
@@ -240,7 +380,7 @@ test("equipment manager controls equipment while borrowers see only their own lo
   assert.ok(naqi.json.data.assets.some((asset) => asset.id === created.json.id));
   const zayn = await request("/api/bootstrap", { cookie: cookies["demo-zayn"] });
   assert.ok(!zayn.json.data.loans.some((loan) => loan.id === issue.json.id));
-  assert.ok(!zayn.json.data.assets.some((asset) => asset.id === created.json.id));
+  assert.ok(zayn.json.data.assets.some((asset) => asset.id === created.json.id));
   const ameen = await request("/api/bootstrap", { cookie: cookies["demo-ameen"] });
   assert.ok(ameen.json.data.assets.some((asset) => asset.id === created.json.id));
   assert.ok(ameen.json.data.loans.some((loan) => loan.id === issue.json.id));

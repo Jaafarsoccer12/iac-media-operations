@@ -37,10 +37,18 @@ export async function POST(request: NextRequest) {
       if (!hasSupabaseAdminConfig()) return NextResponse.json({ error: "Username sign-in needs the server-side account service. Use the sign-in email instead." }, { status: 503 });
       const admin = createSupabaseAdminClient();
       const { data: profile, error: profileError } = await admin.from("profiles").select("id,active").eq("username", email.toLowerCase()).maybeSingle();
-      if (profileError || !profile) return NextResponse.json({ error: "Unable to sign in with those credentials." }, { status: 401 });
+      if (profileError) {
+        console.error("[auth] Username profile lookup failed", { code: profileError.code ?? "unknown" });
+        return NextResponse.json({ error: "Username sign-in is temporarily unavailable. An administrator needs to correct the server-side Supabase account key in Cloudflare." }, { status: 503 });
+      }
+      if (!profile) return NextResponse.json({ error: "Unable to sign in with those credentials." }, { status: 401 });
       if (!profile.active) return NextResponse.json({ error: "This account is not active. Contact an administrator." }, { status: 403 });
       const { data: account, error: accountError } = await admin.auth.admin.getUserById(profile.id);
-      if (accountError || !account.user?.email) return NextResponse.json({ error: "Unable to sign in with those credentials." }, { status: 401 });
+      if (accountError) {
+        console.error("[auth] Username account lookup failed", { code: accountError.code ?? "unknown" });
+        return NextResponse.json({ error: "Username sign-in is temporarily unavailable. An administrator needs to correct the server-side Supabase account key in Cloudflare." }, { status: 503 });
+      }
+      if (!account.user?.email) return NextResponse.json({ error: "Unable to sign in with those credentials." }, { status: 401 });
       email = account.user.email;
     }
     const supabase = await createSupabaseServerClient();

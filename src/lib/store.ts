@@ -30,6 +30,8 @@ function normalizeDemoData(raw: PersistedDemoData): AppData {
   data.equipmentTemplates = Array.isArray(data.equipmentTemplates) ? data.equipmentTemplates : [];
   data.chatMessages = Array.isArray(data.chatMessages) ? data.chatMessages : [];
   data.timeAlarms = Array.isArray(data.timeAlarms) ? data.timeAlarms : [];
+  data.calendarPrograms = Array.isArray(data.calendarPrograms) ? data.calendarPrograms : demoCalendarPrograms();
+  data.eventAttendance = Array.isArray(data.eventAttendance) ? data.eventAttendance : [];
   if (data.categories) data.categories.checklists = orderChecklistProgramPhases(data.categories.checklists);
   const seeded = createDemoData();
   const removedProfiles: Record<string, string> = { "demo-director": "demo-admin", "demo-lead": "demo-ameen", "demo-operator": "demo-naqi", "demo-trainee": "demo-zayn", "demo-organizer": "demo-moqset" };
@@ -59,6 +61,13 @@ function normalizeDemoData(raw: PersistedDemoData): AppData {
       }
     }
     data.crewAssignmentsInitialized = true;
+  }
+  for (const assignment of data.assignments) {
+    if (assignment.response === "Accepted" || assignment.response === "Declined") {
+      if (!data.eventAttendance.some((item) => item.eventId === assignment.eventId && item.userId === assignment.userId)) {
+        data.eventAttendance.push({ eventId: assignment.eventId, userId: assignment.userId, response: assignment.response });
+      }
+    }
   }
   data.incidents = (data.incidents ?? []).filter((item) => item.id !== "incident-sample");
   for (const event of data.events ?? []) {
@@ -133,6 +142,21 @@ function normalizeDemoData(raw: PersistedDemoData): AppData {
   return data;
 }
 
+function demoCalendarPrograms(): NonNullable<AppData["calendarPrograms"]> {
+  const entries: Array<[string, number, string]> = [
+    ["Friday Ceremony", 5, "Weekly mini program · calendar only"],
+    ["Du’a Kumayl", 4, "Weekly mini program · calendar only"],
+    ["Du’a Tawassul", 2, "Weekly mini program · calendar only"],
+    ["After-School Program", 2, "Weekly mini program · calendar only"],
+    ["After-School Program", 4, "Weekly mini program · calendar only"],
+    ["Women’s Friday Night Program", 2, "Weekly mini program · Tuesday schedule as provided"],
+    ["Aqa’id · Sheikh Muhammad Baqir Najafi", 1, "Weekly mini program · calendar only"],
+    ["Aqa’id · Sheikh Muhammad Baqir Najafi", 2, "Weekly mini program · calendar only"],
+    ["Class with Sheikh Mohammed Shirazi", 2, "Weekly mini program · calendar only"],
+  ];
+  return entries.map(([title, weekday, description], index) => ({ id: `demo-calendar-${index + 1}`, title, weekday, description, startTime: "", endTime: "", timeZone: "America/New_York", venue: "", active: true }));
+}
+
 export function hasSupabaseConfig() {
   return Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY);
 }
@@ -153,7 +177,7 @@ export async function readDemoStore(): Promise<AppData> {
     return normalizeDemoData(JSON.parse(content) as PersistedDemoData);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    const initial = createDemoData();
+    const initial = normalizeDemoData(createDemoData());
     await writeFile(dataPath, JSON.stringify(initial, null, 2), "utf8");
     return initial;
   }

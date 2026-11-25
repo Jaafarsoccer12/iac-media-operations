@@ -6,10 +6,7 @@
 # separate terms of service, privacy policy, and support
 # documentation.
 
-# To get started:
-
-# 1. Add your Datadog API (DD_API_KEY) and Application Key (DD_APP_KEY) as secrets to your GitHub repository. For more information, see: https://docs.datadoghq.com/account_management/api-app-keys/.
-# 2. Start using the action within your workflow
+# Add DD_API_KEY and DD_APP_KEY as repository secrets to enable Datadog Synthetic tests.
 
 name: Run Datadog Synthetic tests
 
@@ -26,13 +23,30 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
+    - name: Check Datadog secrets
+      id: datadog-secrets
+      env:
+        DD_API_KEY: ${{ secrets.DD_API_KEY }}
+        DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
+      run: |
+        if [ -n "$DD_API_KEY" ] && [ -n "$DD_APP_KEY" ]; then
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "configured=false" >> "$GITHUB_OUTPUT"
+        fi
+
     # Run Synthetic tests within your GitHub workflow.
     # For additional configuration options visit the action within the marketplace: https://github.com/marketplace/actions/datadog-synthetics-ci
     - name: Run Datadog Synthetic tests
+      if: steps.datadog-secrets.outputs.configured == 'true'
       uses: DataDog/synthetics-ci-github-action@87b505388a22005bb8013481e3f73a367b9a53eb # v1.4.0
       with:
-        api_key: ${{secrets.DD_API_KEY}}
-        app_key: ${{secrets.DD_APP_KEY}}
-        test_search_query: 'tag:e2e-tests' #Modify this tag to suit your tagging strategy
+        api_key: ${{ secrets.DD_API_KEY }}
+        app_key: ${{ secrets.DD_APP_KEY }}
+        test_search_query: 'tag:e2e-tests' # Modify this tag to suit your tagging strategy
+
+    - name: Explain skipped Datadog Synthetic tests
+      if: steps.datadog-secrets.outputs.configured == 'false'
+      run: echo "::warning::Datadog tests skipped because DD_API_KEY and/or DD_APP_KEY repository secrets are missing."
 
 
