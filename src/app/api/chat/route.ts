@@ -5,7 +5,9 @@ import { readDemoStore, updateDemoStore } from "@/lib/store";
 import { createSupabaseAdminClient, hasSupabaseAdminConfig } from "@/lib/supabase/admin";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { sendWebPush } from "@/lib/web-push";
-import type { ChatAttachment, ChatMessage } from "@/lib/types";
+import { CHAT_REACTION_EMOJIS, groupChatReactions, toggleChatReaction } from "@/lib/chat-reactions";
+import { firstUnreadChatMessageId } from "@/lib/operations-visibility.mjs";
+import type { ChatAttachment, ChatMessage, ChatReactionEmoji, Profile } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
@@ -38,12 +40,13 @@ const messageSchema = z.object({
 });
 const editMessageSchema = z.object({ messageId: z.string().uuid(), body: z.string().trim().min(1).max(2000) });
 const deleteMessageSchema = z.object({ messageId: z.string().uuid() });
+const reactionSchema = z.object({ action: z.literal("reaction"), messageId: z.string().uuid(), emoji: z.enum(CHAT_REACTION_EMOJIS) });
 
 function visibleAttachment(attachment: ChatAttachment, demo: boolean): ChatAttachment {
   return demo ? attachment : { ...attachment, dataUrl: undefined, path: attachment.path };
 }
 
-function mapDbMessage(message: { id: string; conversation_type: "all" | "direct"; sender_id: string; recipient_id: string | null; body: string; created_at: string; edited_at?: string | null; mentions?: string[] | null; reply_to_id?: string | null; attachments?: ChatAttachment[] | null; reply?: { id: string; body: string; sender_id: string; attachments?: ChatAttachment[] | null } | { id: string; body: string; sender_id: string; attachments?: ChatAttachment[] | null }[] | null }, receipts: ChatMessage["receipts"] = []): ChatMessage {
+function mapDbMessage(message: { id: string; conversation_type: "all" | "direct"; sender_id: string; recipient_id: string | null; body: string; created_at: string; edited_at?: string | null; mentions?: string[] | null; reply_to_id?: string | null; attachments?: ChatAttachment[] | null; reply?: { id: string; body: string; sender_id: string; attachments?: ChatAttachment[] | null } | { id: string; body: string; sender_id: string; attachments?: ChatAttachment[] | null }[] | null }, receipts: ChatMessage["receipts"] = [], reactions: ChatMessage["reactions"] = []): ChatMessage {
   const reply = Array.isArray(message.reply) ? message.reply[0] : message.reply;
   return {
     id: message.id, conversationType: message.conversation_type, senderId: message.sender_id,
@@ -52,7 +55,7 @@ function mapDbMessage(message: { id: string; conversation_type: "all" | "direct"
     replyToId: message.reply_to_id ?? undefined,
     attachments: (message.attachments ?? []).map((attachment) => visibleAttachment(attachment, false)),
     reply: reply ? { id: reply.id, body: reply.body, senderId: reply.sender_id, attachments: reply.attachments ?? [] } : undefined,
-    receipts,
+    receipts, reactions,
   };
 }
 
@@ -131,36 +134,39 @@ export async function GET(request: Request) {
 
   if (context.mode === "demo") {
     const membersAndMessages = await updateDemoStore((data) => {
-      const members = data.profiles.filter((profile) => profile.active !== false && profile.id !== context.user.id).sort((a, b) => a.fullName.localeCompare(b.fullName)).map((profile) => ({ id: profile.id, fullName: profile.fullName, avatarUrl: profile.avatarUrl, role: profile.role, jobTitle: profile.jobTitle }));
+      const members = data.profiles.filter((profile) => profile.active !== false && profile.id !== context.user.id).sort((a, b) => a.fullName.localeCompare(b.fullName)).map((profile) => ({ id: profile.id, fullName: profile.fullName, email: profile.email, phoneNumber: profile.phoneNumber, avatarUrl: profile.avatarUrl, role: profile.role, accessRoles: profile.accessRoles ?? [profile.role], jobTitle: profile.jobTitle }));
       const allMessages = data.chatMessages ?? [];
       const visible = allMessages.filter((message) => conversationType === "all"
         ? message.conversationType === "all"
         : message.conversationType === "direct" && ((message.senderId === context.user.id && message.recipientId === recipientId) || (message.senderId === recipientId && message.recipientId === context.user.id)));
+      const visibleWindow = [...visible].sort((a, b) => a.createdAt.localeCompare(b.createdAt)).slice(-200);
+      const firstUnreadMessageId = firstUnreadChatMessageId(visibleWindow, context.user.id);
       const readAt = new Date().toISOString();
-      for (const message of visible) {
+      for (const message of visibleWindow) {
         if (message.senderId === context.user.id) continue;
         message.receipts ??= [];
         if (!message.receipts.some((receipt) => receipt.userId === context.user.id)) message.receipts.push({ userId: context.user.id, readAt });
       }
-      const messages = [...visible].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 200).reverse().map((message) => ({
+      const messages = visibleWindow.map((message) => ({
         ...message,
+        reactions: message.reactions ?? [],
         attachments: (message.attachments ?? []).map((attachment) => visibleAttachment(attachment, true)),
         reply: message.replyToId ? (() => {
           const parent = visible.find((item) => item.id === message.replyToId);
           return parent ? { id: parent.id, senderId: parent.senderId, body: parent.body, attachments: parent.attachments ?? [] } : undefined;
         })() : undefined,
       }));
-      return { members, messages };
+      return { members, messages, firstUnreadMessageId };
     });
-    const { members, messages } = membersAndMessages;
-    return NextResponse.json({ members, messages });
+    const { members, messages, firstUnreadMessageId } = membersAndMessages;
+    return NextResponse.json({ members, messages, firstUnreadMessageId });
   }
 
   if (conversationType === "direct" && !z.string().uuid().safeParse(recipientId).success) return messageError("Choose a valid team member.");
   const supabase = await createSupabaseServerClient();
   const messageSelection = "id,conversation_type,sender_id,recipient_id,body,created_at,edited_at,mentions,reply_to_id,attachments";
   const [memberResult, messageResult] = await Promise.all([
-    supabase.rpc("list_crew_chat_members"),
+    supabase.rpc("list_crew_profile_cards"),
     (conversationType === "all"
       ? supabase.from("crew_chat_messages").select(messageSelection).eq("conversation_type", "all")
       : supabase.from("crew_chat_messages").select(messageSelection).eq("conversation_type", "direct").or(`and(sender_id.eq.${context.user.id},recipient_id.eq.${recipientId}),and(sender_id.eq.${recipientId},recipient_id.eq.${context.user.id})`))
@@ -168,7 +174,7 @@ export async function GET(request: Request) {
   ]);
   if (memberResult.error) return messageError(memberResult.error.message, 503);
   if (messageResult.error) return messageError(messageResult.error.message, 503);
-  const members = (memberResult.data ?? []).map((profile: { id: string; full_name: string; avatar_url: string | null; role: string; job_title: string | null }) => ({ id: profile.id, fullName: profile.full_name, avatarUrl: profile.avatar_url ?? undefined, role: profile.role, jobTitle: profile.job_title ?? undefined }));
+  const members = (memberResult.data ?? []).filter((profile: { id: string }) => profile.id !== context.user.id).map((profile: { id: string; full_name: string; email: string; phone_number: string | null; avatar_url: string | null; role: string; access_roles: string[] | null; job_title: string | null }) => ({ id: profile.id, fullName: profile.full_name, email: profile.email ?? "", phoneNumber: profile.phone_number ?? undefined, avatarUrl: profile.avatar_url ?? undefined, role: profile.role as Profile["role"], accessRoles: (profile.access_roles ?? [profile.role]) as Profile["accessRoles"], jobTitle: profile.job_title ?? undefined }));
   const dbMessages = (messageResult.data ?? []) as unknown as Parameters<typeof mapDbMessage>[0][];
   const replyParentIds = [...new Set(dbMessages.flatMap((message) => message.reply_to_id ? [message.reply_to_id] : []))];
   const replyParentResult = replyParentIds.length
@@ -177,7 +183,12 @@ export async function GET(request: Request) {
   if (replyParentResult.error) return messageError(replyParentResult.error.message, 503);
   const replyParents = new Map((replyParentResult.data ?? []).map((parent) => [parent.id, parent]));
   const incomingIds = dbMessages.filter((message) => message.sender_id !== context.user.id).map((message) => message.id);
+  let firstUnread: string | null = null;
   if (incomingIds.length) {
+    const ownReceiptResult = await supabase.from("crew_chat_message_receipts").select("message_id").eq("user_id", context.user.id).in("message_id", incomingIds);
+    if (ownReceiptResult.error) return messageError("Chat unread messages could not be checked.", 503);
+    const alreadyReadIds = new Set((ownReceiptResult.data ?? []).map((receipt) => receipt.message_id));
+    firstUnread = [...dbMessages].reverse().find((message) => message.sender_id !== context.user.id && !alreadyReadIds.has(message.id))?.id ?? null;
     const { error: readError } = await supabase.rpc("mark_crew_chat_messages_read", { p_message_ids: incomingIds });
     if (readError) return messageError("Chat read receipts could not be saved.", 503);
   }
@@ -192,11 +203,24 @@ export async function GET(request: Request) {
     list.push({ userId: receipt.user_id, readAt: receipt.read_at });
     receiptMap.set(receipt.message_id, list);
   }
+  let reactionRows: { message_id: string; user_id: string; emoji: ChatReactionEmoji }[] = [];
+  if (dbMessages.length) {
+    const reactionResult = await supabase.from("crew_chat_message_reactions").select("message_id,user_id,emoji").in("message_id", dbMessages.map((message) => message.id));
+    if (reactionResult.error) return messageError("Chat reactions could not be loaded.", 503);
+    reactionRows = (reactionResult.data ?? []) as typeof reactionRows;
+  }
+  const reactionRowsByMessage = new Map<string, { user_id: string; emoji: ChatReactionEmoji }[]>();
+  for (const row of reactionRows) {
+    const list = reactionRowsByMessage.get(row.message_id) ?? [];
+    list.push({ user_id: row.user_id, emoji: row.emoji });
+    reactionRowsByMessage.set(row.message_id, list);
+  }
+  const reactionMap = new Map([...reactionRowsByMessage].map(([messageId, rows]) => [messageId, groupChatReactions(rows)]));
   const messages: ChatMessage[] = dbMessages.map((message) => mapDbMessage({
     ...message,
     reply: message.reply_to_id ? replyParents.get(message.reply_to_id) ?? null : null,
-  }, receiptMap.get(message.id) ?? [])).reverse();
-  return NextResponse.json({ members, messages });
+  }, receiptMap.get(message.id) ?? [], reactionMap.get(message.id) ?? [])).reverse();
+  return NextResponse.json({ members, messages, firstUnreadMessageId: firstUnread });
 }
 
 export async function POST(request: Request) {
@@ -206,6 +230,47 @@ export async function POST(request: Request) {
   let input: unknown;
   try { input = await request.json(); }
   catch { return messageError("Enter a message to send."); }
+  const action = typeof input === "object" && input !== null ? (input as Record<string, unknown>).action : undefined;
+  if (action !== undefined) {
+    if (action !== "reaction") return messageError("Choose a valid chat action.");
+    const parsedReaction = reactionSchema.safeParse(input);
+    if (!parsedReaction.success) return messageError(parsedReaction.error.issues.map((issue) => issue.message).join(" "));
+    const { messageId, emoji } = parsedReaction.data;
+    if (context.mode === "demo") {
+      try {
+        const reactions = await updateDemoStore((data) => {
+          const message = (data.chatMessages ?? []).find((item) => item.id === messageId);
+          if (!message || (message.conversationType === "direct" && message.senderId !== context.user.id && message.recipientId !== context.user.id)) {
+            throw new Error("That message is not available in this conversation.");
+          }
+          message.reactions = toggleChatReaction(message.reactions, context.user.id, emoji);
+          return message.reactions;
+        });
+        return NextResponse.json({ messageId, reactions });
+      } catch (error) {
+        return messageError(error instanceof Error ? error.message : "The reaction could not be saved.", 403);
+      }
+    }
+
+    const supabase = await createSupabaseServerClient();
+    const { data: target, error: targetError } = await supabase.from("crew_chat_messages").select("id").eq("id", messageId).maybeSingle();
+    if (targetError) return messageError("That message could not be checked.", 503);
+    if (!target) return messageError("That message is not available in this conversation.", 404);
+    const { data: existingReaction, error: existingError } = await supabase.from("crew_chat_message_reactions")
+      .select("emoji").eq("message_id", messageId).eq("user_id", context.user.id).maybeSingle();
+    if (existingError) return messageError("The reaction could not be checked.", 503);
+    if (existingReaction?.emoji === emoji) {
+      const { error } = await supabase.from("crew_chat_message_reactions").delete().eq("message_id", messageId).eq("user_id", context.user.id);
+      if (error) return messageError("The reaction could not be removed.", 503);
+    } else {
+      const { error } = await supabase.from("crew_chat_message_reactions").upsert({ message_id: messageId, user_id: context.user.id, emoji }, { onConflict: "message_id,user_id" });
+      if (error) return messageError("The reaction could not be saved.", 503);
+    }
+    const { data: updatedReactions, error: updatedError } = await supabase.from("crew_chat_message_reactions")
+      .select("user_id,emoji").eq("message_id", messageId);
+    if (updatedError) return messageError("The updated reactions could not be loaded.", 503);
+    return NextResponse.json({ messageId, reactions: groupChatReactions((updatedReactions ?? []) as { user_id: string; emoji: ChatReactionEmoji }[]) });
+  }
   const parsed = messageSchema.safeParse(input);
   if (!parsed.success) return messageError(parsed.error.issues.map((issue) => issue.message).join(" "));
   const values = parsed.data;
@@ -280,17 +345,22 @@ export async function PATCH(request: Request) {
   const parsed = editMessageSchema.safeParse(input);
   if (!parsed.success) return messageError(parsed.error.issues.map((issue) => issue.message).join(" "));
   if (context.mode === "demo") {
-    const updated = await updateDemoStore((data) => {
-      const message = (data.chatMessages ?? []).find((item) => item.id === parsed.data.messageId && item.senderId === context.user.id);
-      if (!message) throw new Error("You can only edit your own messages.");
-      const previousMentions = new Set(message.mentions ?? []);
-      message.body = parsed.data.body;
-      message.editedAt = new Date().toISOString();
-      const mentionedIds = matchMentionedMembers(message.body, data.profiles.filter((profile) => profile.active !== false).map((profile) => ({ id: profile.id, fullName: profile.fullName })), message.conversationType === "direct" ? [message.recipientId ?? ""] : undefined).filter((id) => id !== context.user.id);
-      message.mentions = mentionedIds;
-      for (const mentionedId of mentionedIds.filter((id) => !previousMentions.has(id))) data.notifications.push({ id: crypto.randomUUID(), userId: mentionedId, senderId: context.user.id, title: "You were mentioned in crew chat", detail: `${context.user.fullName} mentioned you in a message.`, date: message.editedAt, read: false, href: "chat" });
-      return message;
-    });
+    let updated: ChatMessage;
+    try {
+      updated = await updateDemoStore((data) => {
+        const message = (data.chatMessages ?? []).find((item) => item.id === parsed.data.messageId && item.senderId === context.user.id);
+        if (!message) throw new Error("You can only edit your own messages.");
+        const previousMentions = new Set(message.mentions ?? []);
+        message.body = parsed.data.body;
+        message.editedAt = new Date().toISOString();
+        const mentionedIds = matchMentionedMembers(message.body, data.profiles.filter((profile) => profile.active !== false).map((profile) => ({ id: profile.id, fullName: profile.fullName })), message.conversationType === "direct" ? [message.recipientId ?? ""] : undefined).filter((id) => id !== context.user.id);
+        message.mentions = mentionedIds;
+        for (const mentionedId of mentionedIds.filter((id) => !previousMentions.has(id))) data.notifications.push({ id: crypto.randomUUID(), userId: mentionedId, senderId: context.user.id, title: "You were mentioned in crew chat", detail: `${context.user.fullName} mentioned you in a message.`, date: message.editedAt, read: false, href: "chat" });
+        return message;
+      });
+    } catch (error) {
+      return messageError(error instanceof Error ? error.message : "Message could not be edited.", 403);
+    }
     return NextResponse.json({ message: updated });
   }
   const supabase = await createSupabaseServerClient();
@@ -357,6 +427,13 @@ export async function DELETE(request: Request) {
   if (!withinGracePeriod && (readers ?? []).length > 0) {
     return messageError("This message can no longer be deleted because it has been read.", 409);
   }
+
+  // Remove dependent receipts explicitly. Some deployed databases created this
+  // table before its message foreign key used ON DELETE CASCADE.
+  const { error: receiptDeleteError } = await admin.from("crew_chat_message_receipts")
+    .delete()
+    .eq("message_id", message.id);
+  if (receiptDeleteError) return messageError("This message's read receipts could not be cleared, so the message was kept.", 503);
 
   const { data: deleted, error: deleteError } = await admin.from("crew_chat_messages")
     .delete()

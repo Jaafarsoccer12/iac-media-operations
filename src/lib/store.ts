@@ -252,7 +252,7 @@ export async function listDemoTeamAccounts() {
     const profile = data.profiles.find((item) => item.id === account.userId);
     if (!profile) return [];
     const accessRoles = normalizeAccessRoles(profile.accessRoles, profile.role);
-    return [{ id: profile.id, fullName: profile.fullName, email: profile.email, username: account.username, jobTitle: profile.jobTitle ?? "", avatarUrl: profile.avatarUrl ?? "", role: primaryAccessRole(accessRoles, profile.role), accessRoles, active: profile.active ?? true, qualification: profile.qualification ?? "Not started", createdAt: "", lastSignInAt: account.lastSignInAt }];
+    return [{ id: profile.id, fullName: profile.fullName, email: profile.email, phoneNumber: profile.phoneNumber ?? "", username: account.username, jobTitle: profile.jobTitle ?? "", avatarUrl: profile.avatarUrl ?? "", role: primaryAccessRole(accessRoles, profile.role), accessRoles, active: profile.active ?? true, qualification: profile.qualification ?? "Not started", createdAt: "", lastSignInAt: account.lastSignInAt }];
   });
 }
 
@@ -272,7 +272,7 @@ export async function authenticateDemoAccount(username: string, password: string
   return { id: profile.id, role: profile.role };
 }
 
-export async function createDemoTeamAccount(values: { fullName: string; username?: string; jobTitle?: string; accessRoles: AppRole[]; avatarUrl?: string }, actorId: string) {
+export async function createDemoTeamAccount(values: { fullName: string; username?: string; phoneNumber?: string; jobTitle?: string; accessRoles: AppRole[]; avatarUrl?: string }, actorId: string) {
   const accessRoles = normalizeAccessRoles(values.accessRoles, "Videographer");
   const role = primaryAccessRole(accessRoles, "Videographer");
   const username = validateUsername(values.username || generatedUsername(values.fullName));
@@ -281,7 +281,7 @@ export async function createDemoTeamAccount(values: { fullName: string; username
   const id = `demo-${crypto.randomUUID()}`;
   const temporaryPassword = randomBytes(18).toString("base64url");
   await updateDemoStore((data) => {
-    data.profiles.push({ id, fullName: values.fullName, email: "", username, role, accessRoles, qualification: "Not started", jobTitle: values.jobTitle ?? "", active: true, avatarUrl: values.avatarUrl ?? "" });
+    data.profiles.push({ id, fullName: values.fullName, email: "", phoneNumber: values.phoneNumber ?? "", username, role, accessRoles, qualification: "Not started", jobTitle: values.jobTitle ?? "", active: true, avatarUrl: values.avatarUrl ?? "" });
     addAudit(data, actorId, "Created team account", "profile", id);
   });
   try {
@@ -294,7 +294,7 @@ export async function createDemoTeamAccount(values: { fullName: string; username
   return { id, username, temporaryPassword };
 }
 
-export async function updateDemoTeamAccount(values: { memberId: string; fullName: string; username: string; jobTitle?: string; accessRoles: AppRole[]; active: boolean; avatarUrl?: string }, actorId: string) {
+export async function updateDemoTeamAccount(values: { memberId: string; fullName: string; username: string; phoneNumber?: string; jobTitle?: string; accessRoles: AppRole[]; active: boolean; avatarUrl?: string }, actorId: string) {
   const accessRoles = normalizeAccessRoles(values.accessRoles, "Videographer");
   const role = primaryAccessRole(accessRoles, "Videographer");
   const username = validateUsername(values.username);
@@ -313,7 +313,7 @@ export async function updateDemoTeamAccount(values: { memberId: string; fullName
   await updateDemoStore((current) => {
     const profile = current.profiles.find((item) => item.id === values.memberId);
     if (!profile) throw new Error("That team member could not be found.");
-    Object.assign(profile, { fullName: values.fullName, username, jobTitle: values.jobTitle ?? "", role, accessRoles, active: values.active, avatarUrl: values.avatarUrl ?? "" });
+    Object.assign(profile, { fullName: values.fullName, username, phoneNumber: values.phoneNumber ?? "", jobTitle: values.jobTitle ?? "", role, accessRoles, active: values.active, avatarUrl: values.avatarUrl ?? "" });
     addAudit(current, actorId, "Updated team account", "profile", profile.id);
   });
   account.username = username;

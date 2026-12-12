@@ -8,14 +8,19 @@ import {
   LogOut, Menu, MessageCircle, Moon, MoreVertical, Paperclip, Pencil, Plus, Radio, Reply, Search, Send, Settings2, ShieldCheck, Sparkles, Sun, Trash2, Users, Video, Wrench, X,
 } from "lucide-react";
 import { can, eventReadiness } from "@/lib/policy.mjs";
+import { isArchivedEvent, isNotificationVisible } from "@/lib/operations-visibility.mjs";
 import { CHECKLIST_PROGRAM_PHASES, normalizeChecklistProgramPhase, orderChecklistProgramPhases } from "@/lib/checklist-phases.mjs";
-import type { AppData, AppRole, Asset, ChatAttachment, ChatMessage, ChecklistTemplateTask, EquipmentTemplateItem, MediaEvent, Profile, SessionContext, SopContentBlock } from "@/lib/types";
+import { CHAT_REACTION_EMOJIS, toggleChatReaction } from "@/lib/chat-reactions";
+import { groupChatMessages } from "@/lib/chat-message-groups.mjs";
+import { buildSopOutline } from "@/lib/sop-outline.mjs";
+import { sopHtmlToEditableBlocks } from "@/lib/sop-document-import";
+import type { AppData, AppRole, Asset, ChatAttachment, ChatMessage, ChatReactionEmoji, ChecklistTemplateTask, EquipmentTemplateItem, MediaEvent, Profile, SessionContext, SopContentBlock } from "@/lib/types";
 import { hasAccessRole, hasManagerAccess } from "@/lib/roles";
 import { fileAsDataUrl, formatFileSize, prepareChatFile } from "@/lib/browser-media";
 
 type PageKey = "dashboard" | "time" | "chat" | "events" | "equipment" | "checklists" | "sops" | "incidents" | "reports" | "notifications" | "settings";
 type AppPayload = { context: SessionContext; data: AppData };
-type TeamAccount = { id: string; fullName: string; email: string; username: string; jobTitle: string; avatarUrl?: string; role: AppRole; accessRoles?: AppRole[]; active: boolean; qualification?: string; createdAt?: string; lastSignInAt: string | null };
+type TeamAccount = { id: string; fullName: string; email: string; phoneNumber?: string; username: string; jobTitle: string; avatarUrl?: string; role: AppRole; accessRoles?: AppRole[]; active: boolean; qualification?: string; createdAt?: string; lastSignInAt: string | null };
 type ModalState = { type: string; id?: string; member?: TeamAccount; username?: string; secret?: string } | null;
 
 const accessRoles: AppRole[] = ["Administrator", "Director", "Videographer", "Video Switcher Operator", "Camera Operator", "PTZ Camera Operator", "Audio Operator", "Equipment Manager", "Video Operator", "Photography"];
@@ -83,6 +88,8 @@ function subscribeToTheme(onChange: () => void) {
     window.removeEventListener("storage", onChange);
   };
 }
+function subscribeToStaticSnapshot() { return () => {}; }
+function getIsApplePlatform() { return typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform); }
 
 function initials(name: string) { return name.split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase(); }
 function displayDate(value: string) { return new Date(`${value}T12:00:00`).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" }); }
@@ -153,7 +160,25 @@ function EmptyState({ icon: Icon = FileText, title, detail, action }: { icon?: t
   return <div className="empty-state"><span className="empty-icon"><Icon size={19} /></span><strong>{title}</strong><p>{detail}</p>{action}</div>;
 }
 function ProfileAvatar({ name, src, className }: { name: string; src?: string; className: string }) {
-  return <span role="img" aria-label={`${name} profile photo`} className={className} style={src ? { backgroundImage: `url(${JSON.stringify(src)})` } : undefined}>{src ? null : initials(name)}</span>;
+  const [failedSrc, setFailedSrc] = useState("");
+  const imageSrc = src && failedSrc !== src ? src : "";
+  return <span role="img" aria-label={`${name} profile photo`} className={className}>{imageSrc ? <NextImage className="profile-avatar-image" src={imageSrc} width={128} height={128} alt="" unoptimized onError={() => setFailedSrc(imageSrc)} /> : initials(name)}</span>;
+}
+function CrewProfilePopover({ person, label, className = "", showAvatar = false, iconOnly = false, eventRole }: { person: Profile; label?: string; className?: string; showAvatar?: boolean; iconOnly?: boolean; eventRole?: string }) {
+  const detailsRef = useRef<HTMLDetailsElement>(null);
+  const accessRoles = person.accessRoles?.join(" · ") || person.role;
+  const productionRoles = person.jobTitle || "Not listed";
+  return <details ref={detailsRef} className={`crew-profile-popover ${className}`}>
+    <summary aria-label={`View ${person.fullName}'s profile`} title={`View ${person.fullName}'s profile`}>
+      {showAvatar && <ProfileAvatar name={person.fullName} src={person.avatarUrl} className="crew-profile-trigger-avatar" />}
+      {!iconOnly && <span>{label ?? person.fullName}</span>}
+    </summary>
+    <div className="crew-profile-card" role="dialog" aria-label={`${person.fullName} contact details`}>
+      <button type="button" className="crew-profile-card-close" aria-label="Close profile details" onClick={() => { if (detailsRef.current) detailsRef.current.open = false; }}><X size={15} /></button>
+      <div className="crew-profile-card-heading"><ProfileAvatar name={person.fullName} src={person.avatarUrl} className="crew-profile-card-avatar" /><div><strong>{person.fullName}</strong><small>{productionRoles}</small></div></div>
+      <dl>{eventRole && <div><dt>Event role</dt><dd>{eventRole}</dd></div>}<div><dt>App access</dt><dd>{accessRoles}</dd></div><div><dt>Phone</dt><dd>{person.phoneNumber ? <a href={`tel:${person.phoneNumber.replace(/[^+\d]/g, "")}`}>{person.phoneNumber}</a> : "Not listed"}</dd></div><div><dt>Email</dt><dd>{person.email ? <a href={`mailto:${person.email}`}>{person.email}</a> : "Not listed"}</dd></div></dl>
+    </div>
+  </details>;
 }
 function BrandMark({ large = false }: { large?: boolean }) {
   return <span className={`brand-mark ${large ? "large" : ""}`} role="img" aria-label="Imam Ali Center logo" style={{ backgroundImage: "url('/iac-media-logo.png')", backgroundPosition: "center", backgroundSize: "contain" }} />;
@@ -264,7 +289,9 @@ export function OperationsApp() {
   const [loading, setLoading] = useState(true);
   const [page, setPage] = useState<PageKey>("dashboard");
   const [mobileNav, setMobileNav] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   const [search, setSearch] = useState("");
+  const isApplePlatform = useSyncExternalStore(subscribeToStaticSnapshot, getIsApplePlatform, () => false);
   const [modal, setModal] = useState<ModalState>(null);
   const [teamRefresh, setTeamRefresh] = useState(0);
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
@@ -278,6 +305,7 @@ export function OperationsApp() {
   const [loginError, setLoginError] = useState("");
   const [loginBusy, setLoginBusy] = useState(false);
   const appSessionEstablished = useRef(false);
+  const consecutiveBootstrapUnauthorized = useRef(0);
   const seenNotificationIds = useRef<Set<string> | null>(null);
   const notificationUserId = useRef<string | null>(null);
   const alarmReminderAt = useRef(new Map<string, number>());
@@ -290,6 +318,8 @@ export function OperationsApp() {
   useEffect(() => {
     const target = new URLSearchParams(window.location.search).get("open");
     if (target === "chat" || target === "time") {
+      // This effect consumes an explicit deep-link request after hydration.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setPage(target);
       window.history.replaceState(null, "", window.location.pathname);
     }
@@ -425,15 +455,23 @@ export function OperationsApp() {
       let response = await fetch("/api/bootstrap", { cache: "no-store" });
       let body = await readApiJson<AppPayload & { error?: string }>(response);
       if (response.status === 401) {
-        await new Promise((resolve) => window.setTimeout(resolve, 250));
-        response = await fetch("/api/bootstrap", { cache: "no-store" });
-        body = await readApiJson<AppPayload & { error?: string }>(response);
+        for (const delay of [400, 900]) {
+          await new Promise((resolve) => window.setTimeout(resolve, delay));
+          response = await fetch("/api/bootstrap", { cache: "no-store" });
+          body = await readApiJson<AppPayload & { error?: string }>(response);
+          if (response.status !== 401) break;
+        }
       }
       if (!response.ok) {
         const hadSession = appSessionEstablished.current;
         if (response.status === 401) {
-          setPayload(null); seenNotificationIds.current = null; notificationUserId.current = null; appSessionEstablished.current = false;
-          if (showLoginFailure || hadSession) setLoginError(body.error ?? "Your sign-in expired. Please sign in again.");
+          consecutiveBootstrapUnauthorized.current += 1;
+          if (showLoginFailure || !hadSession || consecutiveBootstrapUnauthorized.current >= 3) {
+            setPayload(null); seenNotificationIds.current = null; notificationUserId.current = null; appSessionEstablished.current = false;
+            if (showLoginFailure || hadSession) setLoginError(body.error ?? "Your sign-in expired. Please sign in again.");
+          } else {
+            setNotice({ text: "The sign-in check did not respond. Your session is still open; the app will retry.", error: true });
+          }
         } else {
           const message = body.error ?? `Dashboard refresh failed (HTTP ${response.status}).`;
           if (showLoginFailure) setLoginError(`Your sign-in was accepted, but the dashboard could not load: ${message}`);
@@ -442,6 +480,7 @@ export function OperationsApp() {
         return false;
       }
       const nextPayload = body as AppPayload;
+      consecutiveBootstrapUnauthorized.current = 0;
       setCurrentTime(Date.now());
       const nextUserId = nextPayload.context.user.id;
       const managerView = hasManagerAccess(nextPayload.context.user.accessRoles, nextPayload.context.user.role);
@@ -839,7 +878,7 @@ export function OperationsApp() {
   };
 
   return <div className="app-shell">
-    <aside className={`sidebar ${mobileNav ? "is-open" : ""}`}>
+    <aside id="app-sidebar" className={`sidebar ${mobileNav ? "is-open" : ""} ${sidebarOpen ? "" : "is-closed"}`}>
       <div className="brand-lockup"><BrandMark /><div><strong>Media Operations</strong><span>IMAM ALI CENTER</span></div><button className="icon-button mobile-close" onClick={() => setMobileNav(false)} aria-label="Close menu"><X size={18} /></button></div>
       <div className="workspace-label">WORKSPACE</div>
       <nav className="primary-nav" aria-label="Main navigation">
@@ -853,8 +892,8 @@ export function OperationsApp() {
       <div className="sidebar-bottom"><div className={`connection ${context.mode === "demo" ? "demo-connection" : ""}`}><span className="connection-dot" /><span>{context.mode === "demo" ? "Local accounts" : "Supabase connected"}</span></div><div className="sidebar-user"><ProfileAvatar name={user.fullName} src={user.avatarUrl} className="avatar" /><div className="user-lines"><strong>{user.fullName}</strong><span>{user.role}</span></div><button className="icon-button signout" title="Sign out" onClick={signOut} aria-label="Sign out"><LogOut size={16} /></button></div></div>
     </aside>
     {mobileNav && <button className="nav-scrim" aria-label="Close navigation" onClick={() => setMobileNav(false)} />}
-    <div className="main-column">
-      <header className="topbar"><div className="topbar-left"><button className="icon-button menu-toggle" aria-label="Open menu" onClick={() => setMobileNav(true)}><Menu size={20} /></button><span className="breadcrumb">IAC <span>/</span> {pageTitles[page]}</span></div><div className="topbar-right"><label className="global-search"><Search size={16} /><input aria-label="Search visible records" placeholder="Search visible records" value={search} onChange={(event) => setSearch(event.target.value)} /><kbd>⌘ K</kbd></label><ThemeToggle darkMode={darkMode} onToggle={() => setDarkMode((value) => !value)} /><button className={`icon-button notification-button ${visibleNotificationAlert ? "is-alerting" : ""}`} onClick={() => setPage("notifications")} title="Notifications" aria-label={`Notifications${unreadCount ? `, ${unreadCount} unread` : ""}`}><Bell size={18} />{unreadCount > 0 && <b className="top-notification-count">{unreadCount > 99 ? "99+" : unreadCount}</b>}</button><button type="button" className="top-profile-button" title="My profile" aria-label="Open my profile" onClick={() => setModal({ type: "profile" })}><ProfileAvatar name={user.fullName} src={user.avatarUrl} className="top-avatar" /></button></div></header>
+    <div className={`main-column ${sidebarOpen ? "" : "sidebar-is-closed"}`}>
+      <header className="topbar"><div className="topbar-left"><button type="button" className="icon-button sidebar-toggle" aria-label="Toggle sidebar" aria-controls="app-sidebar" title="Show or hide sidebar" onClick={() => { if (window.matchMedia("(max-width: 680px)").matches) { setSidebarOpen(true); setMobileNav((value) => !value); } else setSidebarOpen((value) => !value); }}><Menu size={20} /></button><span className="breadcrumb">IAC <span>/</span> {pageTitles[page]}</span></div><div className="topbar-right"><label className="global-search"><Search size={16} /><input aria-label="Search visible records" placeholder="Search visible records" value={search} onChange={(event) => setSearch(event.target.value)} /><kbd>{isApplePlatform ? "⌘ K" : "Ctrl K"}</kbd></label><ThemeToggle darkMode={darkMode} onToggle={() => setDarkMode((value) => !value)} /><button className={`icon-button notification-button ${visibleNotificationAlert ? "is-alerting" : ""}`} onClick={() => setPage("notifications")} title="Notifications" aria-label={`Notifications${unreadCount ? `, ${unreadCount} unread` : ""}`}><Bell size={18} />{unreadCount > 0 && <b className="top-notification-count">{unreadCount > 99 ? "99+" : unreadCount}</b>}</button><button type="button" className="top-profile-button" title="My profile" aria-label="Open my profile" onClick={() => setModal({ type: "profile" })}><ProfileAvatar name={user.fullName} src={user.avatarUrl} className="top-avatar" /></button></div></header>
       <main key={page} className="main-content page-transition"><div className="page-heading"><div><div className="hero-badge page-heading-badge"><Sparkles size={12} /> OPERATIONS HUB — IN SYNC</div><div className="eyebrow">IMAM ALI CENTER · MEDIA TEAM</div><h1>{pageTitles[page]}</h1></div><div className="page-heading-meta"><span className="today-label">{new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}</span>{page === "events" && can(user.accessRoles ?? user.role, "manage_events") && <button className="button button-primary" onClick={() => setModal({ type: "create-event" })}><Plus size={16} />Create event</button>}{page === "checklists" && hasManagerAccess(user.accessRoles, user.role) && <button className="button button-primary" onClick={() => setModal({ type: "create-checklist-item" })}><Plus size={16} />Add checklist item</button>}{page === "equipment" && can(user.accessRoles ?? user.role, "manage_equipment_inventory") && <button className="button button-primary" onClick={() => setModal({ type: "create-asset" })}><Plus size={16} />Add asset</button>}{page === "incidents" && can(user.accessRoles ?? user.role, "report_incidents") && <button className="button button-primary" onClick={() => setModal({ type: "report-incident" })}><AlertTriangle size={15} />Report issue</button>}{page === "sops" && can(user.accessRoles ?? user.role, "manage_sops") && <button className="button button-primary" onClick={() => setModal({ type: "create-sop" })}><Plus size={16} />New SOP</button>}</div></div>
 
         {loading && <div className="refresh-line"><span />Refreshing records…</div>}
@@ -876,6 +915,7 @@ export function OperationsApp() {
 
 function actionSuccess(action: string) {
   const messages: Record<string, string> = {
+    mark_all_notifications_read: "Unread notifications marked read.",
     create_event: "Event saved as a draft.", update_event: "Event updated.", publish_event: "Schedule published.", delete_event: "Event deleted.", set_event_response: "Your event response was saved.", set_event_program_phase: "Program phase updated.", complete_checklist_item: "Checklist updated.", create_checklist_item: "Checklist item added for the selected member.", update_checklist_item: "Checklist item updated.", delete_checklist_item: "Checklist item removed.", clear_completed_checklists: "Completed items were cleared from the checklist view. Reports are unchanged.", create_checklist_template: "Checklist template saved.", update_checklist_template: "Checklist template updated.", duplicate_checklist_template: "Checklist template duplicated.", delete_checklist_template: "Checklist template deleted.", quick_assign_checklist: "Checklist assigned to the selected member.", create_equipment_template: "Equipment template saved.", update_equipment_template: "Equipment template updated.", duplicate_equipment_template: "Equipment template duplicated.", delete_equipment_template: "Equipment template deleted.", quick_assign_equipment: "Equipment handoff recorded from the saved template.", profile_update: "Your profile was updated.", profile_change_password: "Your password was changed.", create_asset: "Equipment added to inventory.", update_asset: "Equipment record updated.", delete_asset: "Equipment deleted.", delete_equipment_history: "Equipment handoff history deleted.", issue_equipment: "Equipment handoff recorded.", return_equipment: "Equipment return recorded.", report_incident: "Incident report sent to the administrator.", resolve_incident: "Incident resolution recorded.", complete_own_incident: "Incident job marked complete.", update_incident: "Incident record updated.", delete_incident: "Incident deleted.", add_category: "Category added.", delete_category: "Category removed.", reorder_categories: "Category order updated.", create_sop: "SOP draft saved for review.", update_sop_audience: "SOP visibility updated.", publish_sop: "Reviewed procedure published.", mark_notification_read: "Notification marked read.", complete_time_alarm: "Alarm marked complete. Reminders have stopped.", hide_service_history: "That service entry was removed from the report view. Its record is preserved.", reset_member_service_history: "That person's service history was cleared from recognition reports. Original records are preserved.", team_invite: "Invitation sent with a secure password setup link.", team_update_member: "Team account updated.", team_reset_password: "Password setup link sent.", team_set_password: "Password updated. Share it privately; the member can change it after signing in.",
   };
   return messages[action] ?? "Changes saved.";
@@ -1017,7 +1057,7 @@ function TimePage({ data, user, run }: { data: AppData; user: Profile; run: (act
   </>;
 }
 
-type ChatMember = Pick<Profile, "id" | "fullName" | "avatarUrl" | "role" | "jobTitle">;
+type ChatMember = Pick<Profile, "id" | "fullName" | "email" | "phoneNumber" | "avatarUrl" | "role" | "accessRoles" | "jobTitle">;
 function chatFileUrl(path: string) { return `/api/chat/media?path=${encodeURIComponent(path)}`; }
 function isChatImageAttachment(name: string, path: string, type: string) {
   const imageFileName = /\.(?:jpe?g|png|webp|gif)$/i;
@@ -1051,12 +1091,55 @@ function ChatMessageText({ body, members }: { body: string; members: ChatMember[
   return <p>{body.split(pattern).map((part, index) => part.startsWith("@") ? <strong className="chat-mention-text" key={`${index}-${part}`}>{part}</strong> : part)}</p>;
 }
 
+function ChatMessageDetails({ message, members, user, isOwn, seenMembers, unseenMembers, canDeleteMessage, deleting, onReply, onEdit, onDelete }: {
+  message: ChatMessage;
+  members: ChatMember[];
+  user: Profile;
+  isOwn: boolean;
+  seenMembers: ChatMember[];
+  unseenMembers: ChatMember[];
+  canDeleteMessage: boolean;
+  deleting: boolean;
+  onReply: () => void;
+  onEdit: () => void;
+  onDelete: () => void;
+}) {
+  const personFor = (id: string) => id === user.id ? user : members.find((member) => member.id === id);
+  const labelFor = (id: string) => id === user.id ? "You" : personFor(id)?.fullName ?? "Team member";
+  const receiptByUserId = new Map((message.receipts ?? []).map((receipt) => [receipt.userId, receipt]));
+  return <details className="chat-message-menu">
+    <summary className="icon-button" aria-label="Message details and actions" title="Message details"><MoreVertical size={15} /></summary>
+    <div className="chat-message-detail-panel">
+      <strong className="chat-message-detail-title">Message details</strong>
+      <div className="chat-message-detail-row"><span>Sent</span><time dateTime={message.createdAt}>{formatStamp(message.createdAt)}</time></div>
+      <section className="chat-message-detail-section">
+        <strong>Reactions</strong>
+        {message.reactions?.length ? <ul>{message.reactions.map((reaction) => <li key={reaction.emoji}><span className="chat-message-detail-emoji">{reaction.emoji}</span><span>{reaction.userIds.map(labelFor).join(", ") || "No one"}</span></li>)}</ul> : <small>No reactions yet</small>}
+      </section>
+      {isOwn && <section className="chat-message-detail-section chat-message-read-receipts">
+        <strong>Read receipts · {seenMembers.length} of {seenMembers.length + unseenMembers.length} seen</strong>
+        {seenMembers.length ? <ul>{seenMembers.map((member) => <li key={member.id}><ProfileAvatar name={member.fullName} src={member.avatarUrl} className="chat-reader-avatar" /><span className="chat-message-detail-person"><strong>{member.fullName}</strong><small>{receiptByUserId.get(member.id)?.readAt ? `Seen ${formatStamp(receiptByUserId.get(member.id)!.readAt)}` : "Seen"}</small></span></li>)}</ul> : <small>No one has seen this message yet.</small>}
+        {unseenMembers.length > 0 && <div className="chat-message-not-seen"><strong>Not seen</strong><span>{unseenMembers.map((member) => member.fullName).join(", ")}</span></div>}
+      </section>}
+      <div className="chat-message-detail-actions">
+        <button type="button" onClick={(event) => { const menu = event.currentTarget.closest("details"); if (menu) menu.open = false; onReply(); }}><Reply size={13} />Reply</button>
+        {isOwn && <>
+          <button type="button" onClick={(event) => { const menu = event.currentTarget.closest("details"); if (menu) menu.open = false; onEdit(); }}><Pencil size={13} />Edit message</button>
+          <button type="button" className="chat-message-delete" disabled={!canDeleteMessage || deleting} title={canDeleteMessage ? undefined : "You can delete this message within 10 seconds, or later if nobody has read it."} onClick={(event) => { const menu = event.currentTarget.closest("details"); if (menu) menu.open = false; onDelete(); }}>{deleting ? "Deleting…" : "Delete message"}</button>
+        </>}
+      </div>
+    </div>
+  </details>;
+}
+
 function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mode"] }) {
   const [conversationType, setConversationType] = useState<"all" | "direct">("all");
   const [recipientId, setRecipientId] = useState("");
   const [members, setMembers] = useState<ChatMember[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState("");
+  const draftStorageKey = `iac-crew-chat-draft:${user.id}:${conversationType}:${conversationType === "direct" ? recipientId : "all"}`;
+  const [draftLoadedFor, setDraftLoadedFor] = useState<string | null>(null);
   const [imagePreview, setImagePreview] = useState<{ src: string; name: string } | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
@@ -1068,6 +1151,8 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
   const [deletingMessageId, setDeletingMessageId] = useState<string | null>(null);
+  const locallyDeletedMessageIds = useRef(new Set<string>());
+  const [reactingMessageId, setReactingMessageId] = useState<string | null>(null);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [pushAvailable, setPushAvailable] = useState(false);
   const [pushEnabled, setPushEnabled] = useState(false);
@@ -1082,11 +1167,30 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
   const isAtBottom = useRef(true);
   const knownMessageIds = useRef<Set<string> | null>(null);
   const messageStateSignature = useRef<string | null>(null);
+  const pendingFirstUnreadMessageId = useRef<string | null>(null);
   const [freshMessageIds, setFreshMessageIds] = useState<Set<string>>(() => new Set());
   const freshMessageTimer = useRef<number | null>(null);
   const recipient = members.find((member) => member.id === recipientId);
   const mentionCandidates = members.filter((member) => (!mentionQuery || member.fullName.toLocaleLowerCase().includes(mentionQuery.toLocaleLowerCase())) && (conversationType !== "direct" || member.id === recipientId)).slice(0, 6);
   const replyAuthor = replyTo ? replyTo.senderId === user.id ? "You" : members.find((member) => member.id === replyTo.senderId)?.fullName ?? "Team member" : "";
+
+  useEffect(() => {
+    let savedDraft = "";
+    try { savedDraft = window.sessionStorage.getItem(draftStorageKey) ?? ""; }
+    catch { /* Drafts remain available in the current component if session storage is blocked. */ }
+    // Hydrate the selected conversation's draft from browser storage when the room changes.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setDraft(savedDraft);
+    setDraftLoadedFor(draftStorageKey);
+  }, [draftStorageKey]);
+
+  useEffect(() => {
+    if (draftLoadedFor !== draftStorageKey) return;
+    try {
+      if (draft) window.sessionStorage.setItem(draftStorageKey, draft);
+      else window.sessionStorage.removeItem(draftStorageKey);
+    } catch { /* Keep typing usable when session storage is unavailable. */ }
+  }, [draft, draftLoadedFor, draftStorageKey]);
 
   const openImagePreview = (src: string, name: string) => {
     imagePreviewReturnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -1131,17 +1235,17 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
       if (conversationType === "direct") params.set("recipientId", recipientId);
       try {
         const response = await fetch(`/api/chat?${params.toString()}`, { cache: "no-store" });
-        const body = await readApiJson<{ members?: ChatMember[]; messages?: ChatMessage[]; error?: string }>(response);
+        const body = await readApiJson<{ members?: ChatMember[]; messages?: ChatMessage[]; firstUnreadMessageId?: string | null; error?: string }>(response);
         if (!response.ok) throw new Error(body.error || "Chat could not be loaded.");
         if (!active) return;
-        const nextMessages = body.messages ?? [];
+        const nextMessages = (body.messages ?? []).filter((message) => !locallyDeletedMessageIds.current.has(message.id));
         const previousIds = knownMessageIds.current;
-        const hasNewMessages = previousIds !== null && nextMessages.some((message) => !previousIds.has(message.id));
         const nextSignature = JSON.stringify(nextMessages.map((message) => ({
           id: message.id,
           body: message.body,
           editedAt: message.editedAt ?? null,
           receipts: [...(message.receipts ?? [])].map((receipt) => [receipt.userId, receipt.readAt]).sort(([left], [right]) => String(left).localeCompare(String(right))),
+          reactions: [...(message.reactions ?? [])].map((reaction) => [reaction.emoji, [...reaction.userIds].sort()]).sort(([left], [right]) => String(left).localeCompare(String(right))),
         })));
         const messagesChanged = messageStateSignature.current !== nextSignature;
         if (previousIds) {
@@ -1155,8 +1259,12 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
         knownMessageIds.current = new Set(nextMessages.map((message) => message.id));
         messageStateSignature.current = nextSignature;
         setMembers(body.members ?? []);
+        if (previousIds === null) {
+          pendingFirstUnreadMessageId.current = body.firstUnreadMessageId ?? null;
+          shouldScrollToBottom.current = !pendingFirstUnreadMessageId.current;
+        }
         if (messagesChanged) {
-          const shouldFollow = previousIds === null || isAtBottom.current;
+          const shouldFollow = (previousIds === null && !pendingFirstUnreadMessageId.current) || (previousIds !== null && isAtBottom.current);
           if (shouldFollow) shouldScrollToBottom.current = true;
           setMessages(nextMessages);
         }
@@ -1208,9 +1316,20 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
   }, [mode]);
 
   useEffect(() => {
+    const container = messagesRef.current;
+    const targetId = pendingFirstUnreadMessageId.current;
+    if (targetId && container) {
+      pendingFirstUnreadMessageId.current = null;
+      shouldScrollToBottom.current = false;
+      requestAnimationFrame(() => {
+        const target = container.querySelector<HTMLElement>(`[data-message-id="${targetId}"]`);
+        if (target) { target.scrollIntoView({ block: "start", behavior: "auto" }); isAtBottom.current = false; }
+        else container.scrollTo({ top: container.scrollHeight, behavior: "auto" });
+      });
+      return;
+    }
     if (!shouldScrollToBottom.current) return;
     shouldScrollToBottom.current = false;
-    const container = messagesRef.current;
     if (container) requestAnimationFrame(() => container.scrollTo({ top: container.scrollHeight, behavior: "smooth" }));
   }, [messages]);
 
@@ -1249,9 +1368,9 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
     if (!body) return;
     try {
       const response = await fetch("/api/chat", { method: "PATCH", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ messageId, body }) });
-      const result = await response.json() as { message?: ChatMessage; error?: string; warning?: string };
+      const result = await readApiJson<{ message?: ChatMessage; error?: string; warning?: string }>(response);
       if (!response.ok || !result.message) throw new Error(result.error || "Message could not be edited.");
-      setMessages((current) => current.map((message) => message.id === messageId ? { ...result.message!, receipts: message.receipts } : message));
+      setMessages((current) => current.map((message) => message.id === messageId ? { ...result.message!, receipts: message.receipts, reactions: message.reactions } : message));
       setEditingMessageId(null);
       setEditDraft("");
       if (result.warning) setError(result.warning);
@@ -1266,6 +1385,7 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
       const response = await fetch("/api/chat", { method: "DELETE", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ messageId: message.id }) });
       const result = await readApiJson<{ deletedMessageId?: string; error?: string; warning?: string }>(response);
       if (!response.ok || !result.deletedMessageId) throw new Error(result.error || "Message could not be deleted.");
+      locallyDeletedMessageIds.current.add(message.id);
       setMessages((current) => current.filter((item) => item.id !== message.id));
       knownMessageIds.current?.delete(message.id);
       messageStateSignature.current = null;
@@ -1273,6 +1393,24 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
       if (replyTo?.id === message.id) setReplyTo(null);
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Message could not be deleted."); }
     finally { setDeletingMessageId(null); }
+  };
+
+  const reactToMessage = async (message: ChatMessage, emoji: ChatReactionEmoji) => {
+    if (reactingMessageId) return;
+    const previousReactions = message.reactions ?? [];
+    const optimisticReactions = toggleChatReaction(previousReactions, user.id, emoji);
+    setReactingMessageId(message.id);
+    setError("");
+    setMessages((current) => current.map((item) => item.id === message.id ? { ...item, reactions: optimisticReactions } : item));
+    try {
+      const response = await fetch("/api/chat", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "reaction", messageId: message.id, emoji }) });
+      const result = await readApiJson<{ messageId?: string; reactions?: ChatMessage["reactions"]; error?: string }>(response);
+      if (!response.ok || result.messageId !== message.id || !result.reactions) throw new Error(result.error || "The reaction could not be saved.");
+      setMessages((current) => current.map((item) => item.id === message.id ? { ...item, reactions: result.reactions } : item));
+    } catch (cause) {
+      setMessages((current) => current.map((item) => item.id === message.id ? { ...item, reactions: previousReactions } : item));
+      setError(cause instanceof Error ? cause.message : "The reaction could not be saved.");
+    } finally { setReactingMessageId(null); }
   };
 
   const enablePhoneAlerts = async () => {
@@ -1362,36 +1500,61 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
 
   return <>
     <section className="panel crew-chat-panel">
-      <div className="crew-chat-toolbar"><div className="crew-chat-rooms" role="tablist" aria-label="Chat conversations">
-        <button type="button" role="tab" aria-selected={conversationType === "all"} className={`crew-chat-room-button ${conversationType === "all" ? "is-active" : ""}`} onClick={() => { setMessages([]); setFreshMessageIds(new Set()); setLoading(true); setConversationType("all"); setRecipientId(""); setReplyTo(null); }}><Users size={16} /><span><strong>All chat</strong><small>Everyone on the crew</small></span>{unreadCounts.all > 0 && <b className="chat-unread-count">{unreadCounts.all > 99 ? "99+" : unreadCounts.all}</b>}</button>
-        {members.map((member) => { const unread = unreadCounts.direct[member.id] ?? 0; const active = conversationType === "direct" && recipientId === member.id; return <button type="button" role="tab" aria-selected={active} className={`crew-chat-room-button crew-chat-person-room ${active ? "is-active" : ""}`} key={member.id} onClick={() => { setMessages([]); setFreshMessageIds(new Set()); setLoading(true); setRecipientId(member.id); setConversationType("direct"); setReplyTo(null); }}><ProfileAvatar name={member.fullName} src={member.avatarUrl} className="chat-room-avatar" /><span><strong>{member.fullName}</strong><small>{member.jobTitle || member.role}</small></span>{unread > 0 && <b className="chat-unread-count">{unread > 99 ? "99+" : unread}</b>}</button>; })}
+      <div className="crew-chat-toolbar"><div className="crew-chat-rooms" role="group" aria-label="Chat conversations">
+        <button type="button" aria-pressed={conversationType === "all"} className={`crew-chat-room-button ${conversationType === "all" ? "is-active" : ""}`} onClick={() => { setMessages([]); setFreshMessageIds(new Set()); setLoading(true); setConversationType("all"); setRecipientId(""); setReplyTo(null); }}><Users size={16} /><span><strong>All chat</strong><small>Everyone on the crew</small></span>{unreadCounts.all > 0 && <b className="chat-unread-count">{unreadCounts.all > 99 ? "99+" : unreadCounts.all}</b>}</button>
+        {members.map((member) => { const unread = unreadCounts.direct[member.id] ?? 0; const active = conversationType === "direct" && recipientId === member.id; return <div className={`crew-chat-room-entry ${active ? "is-active" : ""}`} key={member.id}><CrewProfilePopover person={member} showAvatar className="chat-room-profile" /><button type="button" aria-pressed={active} aria-label={`Open chat with ${member.fullName}`} className="chat-room-open" onClick={() => { setMessages([]); setFreshMessageIds(new Set()); setLoading(true); setRecipientId(member.id); setConversationType("direct"); setReplyTo(null); }}><MessageCircle size={14} /><span>Chat</span>{unread > 0 && <b className="chat-unread-count">{unread > 99 ? "99+" : unread}</b>}</button></div>; })}
       </div></div>
       {mode === "supabase" && <div className="chat-alert-settings"><div><strong>Phone and device alerts</strong><small>{pushEnabled ? "This device is registered for new @mentions." : "Get a device notification when someone @mentions you, even when the app is closed."}</small></div>{pushAvailable && <button type="button" className="button button-small button-quiet" disabled={pushBusy} onClick={() => void (pushEnabled ? disablePhoneAlerts() : enablePhoneAlerts())}>{pushBusy ? "Saving…" : pushEnabled ? "Turn off" : "Enable phone alerts"}</button>}</div>}{pushMessage && <p className="chat-push-status" role="status">{pushMessage}</p>}
-      <div className="crew-chat-heading"><div>{conversationType === "all" ? <><span className="eyebrow">TEAM ROOM</span><h3>All chat</h3></> : <><ProfileAvatar name={recipient?.fullName ?? "Team member"} src={recipient?.avatarUrl} className="chat-heading-avatar" /><span><h3>{recipient?.fullName ?? "Direct chat"}</h3><small>{recipient?.jobTitle || recipient?.role || "Team member"}</small></span></>}</div><span className="chat-live-indicator"><i />Updates automatically</span></div>
+       <div className="crew-chat-heading"><div>{conversationType === "all" ? <><span className="eyebrow">TEAM ROOM</span><h3>All chat</h3></> : recipient ? <CrewProfilePopover person={recipient} showAvatar className="chat-heading-profile" /> : <span><h3>Direct chat</h3></span>}</div><span className="chat-live-indicator"><i />Updates automatically</span></div>
       <div ref={messagesRef} onScroll={updateScrollPosition} className="crew-chat-messages" aria-live="polite" aria-label={conversationType === "all" ? "All crew messages" : `Messages with ${recipient?.fullName ?? "team member"}`}>
-        {conversationType === "direct" && !recipientId ? <div className="crew-chat-empty">Choose a team member to start a direct chat.</div> : loading ? <div className="crew-chat-empty">Loading messages…</div> : messages.length ? messages.map((message) => {
-          const isOwn = message.senderId === user.id;
-          const author = isOwn ? user : members.find((member) => member.id === message.senderId);
-          const receiptAudience = conversationType === "direct" ? members.filter((member) => member.id === recipientId) : members;
-          const readIds = new Set((message.receipts ?? []).map((receipt) => receipt.userId));
-          const seenMembers = receiptAudience.filter((member) => readIds.has(member.id));
-          const unseenMembers = receiptAudience.filter((member) => !readIds.has(member.id));
-          const canDeleteMessage = isOwn && (Date.now() - Date.parse(message.createdAt) < 10_000 || seenMembers.length === 0);
-          return <article key={message.id} className={`chat-message-row ${isOwn ? "is-own" : ""} ${freshMessageIds.has(message.id) ? "is-new-arrival" : ""}`}>
-            <ProfileAvatar name={author?.fullName ?? "Team member"} src={author?.avatarUrl} className="chat-avatar" />
-             <div className="chat-message-content"><div className="chat-message-meta"><strong>{isOwn ? "You" : author?.fullName ?? "Team member"}</strong><time dateTime={message.createdAt}>{formatStamp(message.createdAt)}</time></div>
-               {message.reply && <div className="chat-reply-quote"><strong>{message.reply.senderId === user.id ? "You" : members.find((member) => member.id === message.reply?.senderId)?.fullName ?? "Team member"}</strong><span>{message.reply.body || "Attachment"}</span></div>}
-                {message.body && (editingMessageId === message.id ? <form className="chat-message-edit-form" onSubmit={(event) => void saveMessageEdit(event, message.id)}><textarea aria-label="Edit message" maxLength={2000} value={editDraft} onChange={(event) => setEditDraft(event.currentTarget.value)} autoFocus /><div><button type="button" className="button button-small button-quiet" onClick={() => { setEditingMessageId(null); setEditDraft(""); }}>Cancel</button><button type="submit" className="button button-small button-primary" disabled={!editDraft.trim()}>Save edit</button></div></form> : <ChatMessageText body={message.body} members={members} />)}
-               {message.attachments?.length ? <div className="chat-attachment-list">{message.attachments.map((attachment, index) => <ChatAttachmentPreview attachment={attachment} onOpenImage={openImagePreview} key={`${message.id}-file-${index}`} />)}</div> : null}
-                <div className="chat-message-footer"><button type="button" className="chat-reply-button" onClick={() => setReplyTo(message)}><Reply size={13} />Reply</button>{message.editedAt && <small className="chat-edited-label">Edited</small>}{isOwn && <><details className="chat-message-menu"><summary className="icon-button" aria-label="Message options"><MoreVertical size={15} /></summary><div><button type="button" onClick={(event) => { const menu = event.currentTarget.closest("details"); if (menu) menu.open = false; setEditingMessageId(message.id); setEditDraft(message.body); }}>Edit message</button>{canDeleteMessage && <button type="button" className="chat-message-delete" disabled={deletingMessageId === message.id} onClick={(event) => { const menu = event.currentTarget.closest("details"); if (menu) menu.open = false; if (window.confirm("Delete this message for everyone?")) void deleteMessage(message); }}>{deletingMessageId === message.id ? "Deleting…" : "Delete message"}</button>}</div></details><details className="chat-reader-details"><summary className="chat-readers" aria-label={`${seenMembers.length} seen, ${unseenMembers.length} not seen`}>{seenMembers.slice(0, 3).map((reader) => <ProfileAvatar key={reader.id} name={reader.fullName} src={reader.avatarUrl} className="chat-reader-avatar" />)}{seenMembers.length > 3 && <span className="chat-reader-overflow">+{seenMembers.length - 3}</span>}<small>{seenMembers.length ? `${seenMembers.length} seen` : "Sent"}</small></summary><div className="chat-reader-popover"><div><strong>Seen</strong><span>{seenMembers.map((reader) => reader.fullName).join(", ") || "No one yet"}</span></div><div><strong>Not seen</strong><span>{unseenMembers.map((reader) => reader.fullName).join(", ") || "Everyone has seen it"}</span></div></div></details></>}</div>
-             </div>
+        {conversationType === "direct" && !recipientId ? <div className="crew-chat-empty">Choose a team member to start a direct chat.</div> : loading ? <div className="crew-chat-empty">Loading messages…</div> : messages.length ? groupChatMessages(messages).map((group) => {
+          const isOwn = group.senderId === user.id;
+          const author = isOwn ? user : members.find((member) => member.id === group.senderId);
+          const groupIsNew = group.messages.some((message) => freshMessageIds.has(message.id));
+          return <article key={group.id} className={`chat-message-row ${isOwn ? "is-own" : ""} ${groupIsNew ? "is-new-arrival" : ""}`}>
+            <div className="chat-message-content">
+              <div className="chat-message-meta">{author ? <CrewProfilePopover person={author} showAvatar className="chat-author-profile" /> : <strong>{isOwn ? user.fullName : "Team member"}</strong>}<time dateTime={group.messages[0].createdAt}>{formatStamp(group.messages[0].createdAt)}</time></div>
+              <div className="chat-message-sequence">
+                {group.messages.map((message) => {
+                  const receiptAudience = conversationType === "direct" ? members.filter((member) => member.id === recipientId) : members;
+                  const readIds = new Set((message.receipts ?? []).map((receipt) => receipt.userId));
+                  const seenMembers = receiptAudience.filter((member) => readIds.has(member.id));
+                  const unseenMembers = receiptAudience.filter((member) => !readIds.has(member.id));
+                  const canDeleteMessage = isOwn && (Date.now() - Date.parse(message.createdAt) < 10_000 || seenMembers.length === 0);
+                  return <section key={message.id} data-message-id={message.id} className={`chat-message-bubble ${freshMessageIds.has(message.id) ? "is-new-arrival" : ""}`}>
+                    {message.reply && <div className="chat-reply-quote"><strong>{message.reply.senderId === user.id ? "You" : members.find((member) => member.id === message.reply?.senderId)?.fullName ?? "Team member"}</strong><span>{message.reply.body || "Attachment"}</span></div>}
+                    {message.body && (editingMessageId === message.id ? <form className="chat-message-edit-form" onSubmit={(event) => void saveMessageEdit(event, message.id)}><textarea aria-label="Edit message" maxLength={2000} value={editDraft} onChange={(event) => setEditDraft(event.currentTarget.value)} autoFocus /><div><button type="button" className="button button-small button-quiet" onClick={() => { setEditingMessageId(null); setEditDraft(""); }}>Cancel</button><button type="submit" className="button button-small button-primary" disabled={!editDraft.trim()}>Save edit</button></div></form> : <ChatMessageText body={message.body} members={members} />)}
+                    {message.attachments?.length ? <div className="chat-attachment-list">{message.attachments.map((attachment, index) => <ChatAttachmentPreview attachment={attachment} onOpenImage={openImagePreview} key={`${message.id}-file-${index}`} />)}</div> : null}
+                    <div className="chat-message-reactions" aria-label="Message reactions">
+                      {(message.reactions ?? []).map((reaction) => {
+                        const reacted = reaction.userIds.includes(user.id);
+                        return <button key={reaction.emoji} type="button" className={`chat-reaction-pill ${reacted ? "is-selected" : ""}`} aria-pressed={reacted} aria-label={`${reaction.emoji}, ${reaction.userIds.length} reaction${reaction.userIds.length === 1 ? "" : "s"}${reacted ? ", you reacted" : ""}`} title={`${reaction.userIds.length} reaction${reaction.userIds.length === 1 ? "" : "s"}`} disabled={reactingMessageId === message.id} onClick={() => void reactToMessage(message, reaction.emoji)}><span>{reaction.emoji}</span><span>{reaction.userIds.length}</span></button>;
+                      })}
+                      <details className="chat-reaction-picker">
+                        <summary className="chat-reaction-add" aria-label="Add reaction" title="Add reaction"><Plus size={13} /></summary>
+                        <div role="group" aria-label="Choose a reaction">
+                          {CHAT_REACTION_EMOJIS.map((emoji) => <button key={emoji} type="button" aria-label={`React with ${emoji}`} disabled={reactingMessageId === message.id} onClick={(event) => { const menu = event.currentTarget.closest("details"); if (menu) menu.open = false; void reactToMessage(message, emoji); }}>{emoji}</button>)}
+                        </div>
+                      </details>
+                    </div>
+                    <div className="chat-message-footer">
+                      {message.editedAt && <small className="chat-edited-label">Edited</small>}
+                      <ChatMessageDetails message={message} members={members} user={user} isOwn={isOwn} seenMembers={seenMembers} unseenMembers={unseenMembers} canDeleteMessage={canDeleteMessage} deleting={deletingMessageId === message.id}
+                        onReply={() => setReplyTo(message)}
+                        onEdit={() => { setEditingMessageId(message.id); setEditDraft(message.body); }}
+                        onDelete={() => { if (window.confirm("Delete this message for everyone?")) void deleteMessage(message); }} />
+                    </div>
+                  </section>;
+                })}
+              </div>
+            </div>
           </article>;
         }) : <div className="crew-chat-empty"><MessageCircle size={22} /><strong>{conversationType === "all" ? "Start the crew conversation" : "No messages yet"}<small>Send a message to get the conversation started.</small></strong></div>}
       </div>
       {error && <p className="crew-chat-error" role="alert">{error}</p>}
       {replyTo && <div className="chat-reply-composer"><span><strong>Replying to {replyAuthor}</strong><small>{replyTo.body || "Attachment"}</small></span><button type="button" className="icon-button" onClick={() => setReplyTo(null)} aria-label="Cancel reply"><X size={15} /></button></div>}
       {pendingAttachments.length > 0 && <div className="chat-pending-files">{pendingAttachments.map((attachment, index) => <div className="chat-pending-file" key={`${attachment.name}-${index}`}><span>{attachment.name} · {formatFileSize(attachment.size)}</span><button type="button" className="icon-button" aria-label={`Remove ${attachment.name}`} onClick={() => setPendingAttachments((current) => current.filter((_, itemIndex) => itemIndex !== index))}><X size={14} /></button></div>)}</div>}
-      <form className="crew-chat-composer" onSubmit={sendMessage}><label className="chat-attach-button" title="Attach photos, videos, audio, or files"><Paperclip size={18} /><input aria-label="Attach photos, videos, audio, or files" type="file" multiple accept=".jpg,.jpeg,.png,.webp,.gif,video/mp4,video/webm,video/quicktime,audio/mpeg,audio/mp4,.m4a,.mp3,.pdf,.heic,.heif" onChange={attachFiles} /></label><div className="chat-composer-textarea-wrap">{mentionQuery !== null && mentionCandidates.length > 0 && <div className="chat-mention-menu" role="listbox" aria-label="Mention a crew member">{mentionCandidates.map((member) => <button type="button" role="option" aria-selected="false" key={member.id} onMouseDown={(event) => event.preventDefault()} onClick={() => insertMention(member)}><ProfileAvatar name={member.fullName} src={member.avatarUrl} className="chat-room-avatar" /><span><strong>{member.fullName}</strong><small>{member.jobTitle || member.role}</small></span></button>)}</div>}<textarea ref={messageInputRef} aria-label="Write a message" maxLength={2000} placeholder={conversationType === "direct" && !recipientId ? "Choose a team member first" : "Write a message… use @name to notify someone"} value={draft} onChange={(event) => { setDraft(event.currentTarget.value); updateMentionQuery(event.currentTarget.value, event.currentTarget.selectionStart); }} onClick={(event) => updateMentionQuery(event.currentTarget.value, event.currentTarget.selectionStart)} disabled={conversationType === "direct" && !recipientId} /></div><button className="button button-primary" type="submit" disabled={sending || uploadingFiles || (!draft.trim() && !pendingAttachments.length) || (conversationType === "direct" && !recipientId)}><Send size={15} />{uploadingFiles ? "Uploading…" : sending ? "Sending…" : "Send"}</button></form>
+      <form className="crew-chat-composer" onSubmit={sendMessage}><label className="chat-attach-button" title="Attach photos, videos, audio, or files"><Paperclip size={18} /><input aria-label="Attach photos, videos, audio, or files" type="file" multiple accept=".jpg,.jpeg,.png,.webp,.gif,video/mp4,video/webm,video/quicktime,audio/mpeg,audio/mp4,.m4a,.mp3,.pdf,.heic,.heif" onChange={attachFiles} /></label><div className="chat-composer-textarea-wrap">{mentionQuery !== null && mentionCandidates.length > 0 && <div className="chat-mention-menu" role="listbox" aria-label="Mention a crew member">{mentionCandidates.map((member) => <button type="button" role="option" aria-selected="false" key={member.id} onMouseDown={(event) => event.preventDefault()} onClick={() => insertMention(member)}><ProfileAvatar name={member.fullName} src={member.avatarUrl} className="chat-room-avatar" /><span><strong>{member.fullName}</strong><small>{member.jobTitle || member.role}</small></span></button>)}</div>}<textarea ref={messageInputRef} aria-label="Write a message" maxLength={2000} placeholder={conversationType === "direct" && !recipientId ? "Choose a team member first" : "Write a message… use @name to notify someone"} value={draft} onChange={(event) => { setDraft(event.currentTarget.value); updateMentionQuery(event.currentTarget.value, event.currentTarget.selectionStart); }} onClick={(event) => updateMentionQuery(event.currentTarget.value, event.currentTarget.selectionStart)} disabled={(conversationType === "direct" && !recipientId) || draftLoadedFor !== draftStorageKey} /></div><button className="button button-primary" type="submit" disabled={sending || uploadingFiles || draftLoadedFor !== draftStorageKey || (!draft.trim() && !pendingAttachments.length) || (conversationType === "direct" && !recipientId)}><Send size={15} />{uploadingFiles ? "Uploading…" : sending ? "Sending…" : "Send"}</button></form>
     </section>
     {imagePreview && <div className="chat-image-lightbox" role="presentation" onMouseDown={(event) => { if (event.currentTarget === event.target) setImagePreview(null); }}><section className="chat-image-lightbox-dialog" role="dialog" aria-modal="true" aria-label={`Image preview: ${imagePreview.name}`}><button ref={imagePreviewCloseRef} type="button" className="icon-button chat-image-lightbox-close" aria-label="Close image preview" onClick={() => setImagePreview(null)}><X size={20} /></button><div className="chat-image-lightbox-frame"><NextImage unoptimized fill sizes="92vw" src={imagePreview.src} alt={imagePreview.name} className="chat-image-lightbox-image" /></div><p className="chat-image-lightbox-name">{imagePreview.name}</p></section></div>}
   </>;
@@ -1454,17 +1617,19 @@ function EventRow({ event, data, onClick }: { event: MediaEvent; data: AppData; 
 function EventsPage({ data, user, searchMatch, openModal, run }: { data: AppData; user: Profile; searchMatch: (value: string) => boolean; openModal: (state: ModalState) => void; run: (action: string, payload?: Record<string, unknown>) => Promise<void> }) {
   const [selected, setSelected] = useState<string | null>(null);
   const [view, setView] = useState<"list" | "calendar">("list");
+  const [showPreviousEvents, setShowPreviousEvents] = useState(false);
   const [visibleEventCount, setVisibleEventCount] = useState(6);
   const [month, setMonth] = useState(() => { const date = new Date(); return new Date(date.getFullYear(), date.getMonth(), 1); });
-  const events = [...data.events].filter((event) => searchMatch(`${event.title} ${event.category} ${event.venue} ${event.date}`)).sort((a, b) => a.date.localeCompare(b.date));
+  const matchingEvents = data.events.filter((event) => searchMatch(`${event.title} ${event.category} ${event.venue} ${event.date}`));
+  const events = matchingEvents.filter((event) => isArchivedEvent(event, localCalendarDate()) === showPreviousEvents).sort((a, b) => showPreviousEvents ? b.date.localeCompare(a.date) : a.date.localeCompare(b.date));
   const visibleEvents = events.slice(0, visibleEventCount);
   const manage = can(user.accessRoles ?? user.role, "manage_events");
   const admin = hasManagerAccess(user.accessRoles, user.role);
   const canEditCategories = admin || hasAccessRole(user.accessRoles, user.role, "Equipment Manager");
   return <>
     <PageIntro title="Production schedule" detail="Event times use the local timezone for each venue. Open an event to review the program details and checklist readiness." />
-    <div className="filter-row"><div className="segmented-control"><button className={view === "list" ? "selected" : ""} onClick={() => setView("list")}><CalendarDays size={15} />List</button><button className={view === "calendar" ? "selected" : ""} onClick={() => setView("calendar")}><CalendarDays size={15} />Calendar</button></div><div className="filter-note"><span className="equipment-dot available" />{events.length} event{events.length === 1 ? "" : "s"} in view</div>{canEditCategories && <CategoryManagerButton kind="events" openModal={openModal} />}</div>
-    {view === "calendar" ? <section className="panel event-calendar"><div className="calendar-heading"><button className="button button-small button-quiet" onClick={() => setMonth((value) => new Date(value.getFullYear(), value.getMonth() - 1, 1))}>Previous</button><h3>{month.toLocaleDateString(undefined, { month: "long", year: "numeric" })}</h3><button className="button button-small button-quiet" onClick={() => setMonth((value) => new Date(value.getFullYear(), value.getMonth() + 1, 1))}>Next</button></div><div className="calendar-grid">{["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((day) => <span className="calendar-weekday" key={day}>{day}</span>)}{Array.from({ length: 42 }, (_, index) => { const date = new Date(month.getFullYear(), month.getMonth(), 1 - month.getDay() + index); const dateKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`; const dayEvents = events.filter((event) => event.date === dateKey); return <div className={`calendar-day ${date.getMonth() !== month.getMonth() ? "outside-month" : ""}`} key={dateKey}><span>{date.getDate()}</span>{dayEvents.map((event) => <button key={event.id} title={`${event.title} · ${event.category}`} onClick={() => openModal({ type: "show-event", id: event.id })}>{event.title}</button>)}</div>; })}</div></section> : events.length ? <><div className="event-list-view">{visibleEvents.map((event) => {
+    <div className="filter-row"><div className="segmented-control" role="group" aria-label="Event display"><button type="button" className={view === "list" ? "selected" : ""} aria-pressed={view === "list"} onClick={() => setView("list")}><CalendarDays size={15} />List</button><button type="button" className={view === "calendar" ? "selected" : ""} aria-pressed={view === "calendar"} onClick={() => setView("calendar")}><CalendarDays size={15} />Calendar</button></div><div className="segmented-control" role="group" aria-label="Upcoming or previous events"><button type="button" className={!showPreviousEvents ? "selected" : ""} aria-pressed={!showPreviousEvents} onClick={() => { setShowPreviousEvents(false); setSelected(null); setVisibleEventCount(6); }}>Upcoming</button><button type="button" className={showPreviousEvents ? "selected" : ""} aria-pressed={showPreviousEvents} onClick={() => { setShowPreviousEvents(true); setSelected(null); setVisibleEventCount(6); }}>Previous events</button></div><div className="filter-note"><span className="equipment-dot available" />{events.length} {showPreviousEvents ? "previous " : ""}event{events.length === 1 ? "" : "s"} in view</div>{canEditCategories && <CategoryManagerButton kind="events" openModal={openModal} />}</div>
+    {view === "calendar" ? <section className="panel event-calendar"><div className="calendar-heading"><button className="button button-small button-quiet" onClick={() => setMonth((value) => new Date(value.getFullYear(), value.getMonth() - 1, 1))}>Previous</button><h3>{month.toLocaleDateString(undefined, { month: "long", year: "numeric" })}</h3><button className="button button-small button-quiet" onClick={() => setMonth((value) => new Date(value.getFullYear(), value.getMonth() + 1, 1))}>Next</button></div><div className="calendar-grid">{["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((day) => <span className="calendar-weekday" key={day}>{day}</span>)}{Array.from({ length: 42 }, (_, index) => { const date = new Date(month.getFullYear(), month.getMonth(), 1 - month.getDay() + index); const dateKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`; const dayEvents = events.filter((event) => event.date === dateKey); const isToday = dateKey === localCalendarDate(); return <div className={`calendar-day ${date.getMonth() !== month.getMonth() ? "outside-month" : ""} ${isToday ? "today" : ""}`} aria-current={isToday ? "date" : undefined} key={dateKey}><span>{date.getDate()}</span>{dayEvents.map((event) => <button key={event.id} title={`${event.title} · ${event.category}`} onClick={() => openModal({ type: "show-event", id: event.id })}>{event.title}</button>)}</div>; })}</div></section> : events.length ? <><div className="event-list-view">{visibleEvents.map((event) => {
       const open = selected === event.id;
       const checklistCount = data.checklistItems.filter((item) => item.eventId === event.id).length;
       const readiness = eventReadiness(event, data.checklistItems);
@@ -1495,7 +1660,7 @@ function EventsPage({ data, user, searchMatch, openModal, run }: { data: AppData
                   {eventCrew.length ? <div className="event-crew-list">{eventCrew.map((assignment) => {
                     const person = data.profiles.find((item) => item.id === assignment.userId);
                     return <div className="event-crew-line" key={assignment.id}>
-                      <span>{person?.fullName ?? assignment.roleName}<small>{assignment.roleName}</small></span>
+                      {person ? <CrewProfilePopover person={person} label={person.fullName} eventRole={assignment.roleName} className="event-crew-profile" /> : <span>{assignment.roleName}</span>}
                       {<StatusPill tone={assignment.response === "Accepted" ? "success" : assignment.response === "Declined" ? "danger" : "warning"}>{assignment.response === "Accepted" ? "Attending" : assignment.response === "Declined" ? "Not attending" : "No response"}</StatusPill>}
                     </div>;
                   })}</div> : <span className="subtle-empty">No crew selected</span>}
@@ -1600,7 +1765,7 @@ function EquipmentPage({ data, user, searchMatch, openModal, run }: { data: AppD
       const availableQuantity = asset.condition === "Good" && ["Available", "Checked out"].includes(asset.status) ? Math.max(0, totalQuantity - borrowedQuantity) : 0;
       const hasActiveAssetLoan = activeAssetLoans.length > 0;
       const displayStatus = asset.status === "Under maintenance" || asset.status === "Damaged" || asset.status === "Missing" || asset.status === "Retired" ? asset.status : availableQuantity === 0 && borrowedQuantity > 0 ? "Borrowed" : borrowedQuantity > 0 ? "Partially borrowed" : asset.status;
-      return <section className="asset-card" key={asset.id}><div className="asset-card-head"><button type="button" className={`asset-category-icon asset-image-trigger ${asset.imagePath ? "has-photo" : ""}`} onClick={() => openModal({ type: "asset-details", id: asset.id })} aria-label={`View ${asset.name} details and photo`} title="View equipment details">{asset.imagePath ? <NextImage src={`/api/equipment/media?assetId=${encodeURIComponent(asset.id)}`} alt={asset.name} width={56} height={56} unoptimized /> : asset.category.toLowerCase().includes("audio") || asset.category.toLowerCase().includes("microphone") ? <Headphones size={19} /> : asset.category.toLowerCase().includes("cable") ? <Wrench size={19} /> : <Video size={19} />}</button><StatusPill tone={displayStatus === "Available" ? "success" : ["Under maintenance", "Damaged", "Missing"].includes(displayStatus) ? "danger" : borrowedQuantity > 0 ? "warning" : "neutral"}>{displayStatus}</StatusPill></div><span className="asset-code">{asset.assetCode} · {asset.category}</span><h3><button type="button" className="asset-detail-link" onClick={() => openModal({ type: "asset-details", id: asset.id })}>{asset.name}<ArrowRight size={13} /></button></h3><div className="asset-spec-row"><span><small>LOCATION</small>{asset.location || "Not recorded"}</span><span><small>CONDITION</small>{asset.condition}</span><span><small>STOCK</small>{totalQuantity} total · {borrowedQuantity} borrowed · {availableQuantity} available</span></div>{asset.model && <p className="asset-notes">{asset.model}{asset.notes ? " · " + asset.notes : ""}</p>}{activeBorrowers.length > 0 && <div className="asset-borrowers"><div className="asset-borrowers-heading"><Users size={14} /><strong>Checked out by</strong></div>{activeBorrowers.map(({ loan: activeLoan, profile }) => <div className="asset-borrower" key={activeLoan.id}><span><strong>{profile?.fullName ?? "Team member"}</strong><small>{activeLoan.quantity ?? 1} unit{(activeLoan.quantity ?? 1) === 1 ? "" : "s"} · {formatStamp(activeLoan.issuedAt)}</small>{activeLoan.checkoutNotes && <small>Handoff details: {activeLoan.checkoutNotes}</small>}</span></div>)}</div>}
+      return <section className="asset-card asset-card-clickable" key={asset.id} role="button" tabIndex={0} aria-label={`Open details for ${asset.name}`} onClick={(event) => { if ((event.target as HTMLElement).closest("button,a,input,select,textarea")) return; openModal({ type: "asset-details", id: asset.id }); }} onKeyDown={(event) => { if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return; event.preventDefault(); openModal({ type: "asset-details", id: asset.id }); }}><div className="asset-card-head"><button type="button" className={`asset-category-icon asset-image-trigger ${asset.imagePath ? "has-photo" : ""}`} onClick={() => openModal({ type: "asset-details", id: asset.id })} aria-label={`View ${asset.name} details and photo`} title="View equipment details">{asset.imagePath ? <NextImage src={`/api/equipment/media?assetId=${encodeURIComponent(asset.id)}`} alt={asset.name} width={56} height={56} unoptimized /> : asset.category.toLowerCase().includes("audio") || asset.category.toLowerCase().includes("microphone") ? <Headphones size={19} /> : asset.category.toLowerCase().includes("cable") ? <Wrench size={19} /> : <Video size={19} />}</button><StatusPill tone={displayStatus === "Available" ? "success" : ["Under maintenance", "Damaged", "Missing"].includes(displayStatus) ? "danger" : borrowedQuantity > 0 ? "warning" : "neutral"}>{displayStatus}</StatusPill></div><span className="asset-code">{asset.assetCode} · {asset.category}</span><h3><button type="button" className="asset-detail-link" onClick={() => openModal({ type: "asset-details", id: asset.id })}>{asset.name}<ArrowRight size={13} /></button></h3><div className="asset-spec-row"><span><small>LOCATION</small>{asset.location || "Not recorded"}</span><span><small>CONDITION</small>{asset.condition}</span><span><small>STOCK</small>{totalQuantity} total · {borrowedQuantity} borrowed · {availableQuantity} available</span></div>{asset.model && <p className="asset-notes">{asset.model}{asset.notes ? " · " + asset.notes : ""}</p>}{activeBorrowers.length > 0 && <div className="asset-borrowers"><div className="asset-borrowers-heading"><Users size={14} /><strong>Checked out by</strong></div>{activeBorrowers.map(({ loan: activeLoan, profile }) => <div className="asset-borrower" key={activeLoan.id}><span><strong>{profile?.fullName ?? "Team member"}</strong><small>{activeLoan.quantity ?? 1} unit{(activeLoan.quantity ?? 1) === 1 ? "" : "s"} · {formatStamp(activeLoan.issuedAt)}</small>{activeLoan.checkoutNotes && <small>Handoff details: {activeLoan.checkoutNotes}</small>}</span></div>)}</div>}
         {(manage || admin || (isAdministrator && assetLoans.length > 0) || manageInventory) && <div className="asset-actions">{manage && availableQuantity > 0 && <button className="button button-small button-primary" onClick={() => openModal({ type: "checkout-equipment", id: asset.id })}><ArrowDownToLine size={14} />Log handoff</button>}{manage && activeAssetLoans.map((activeLoan) => { const borrowerName = data.profiles.find((person) => person.id === activeLoan.borrowerId)?.fullName ?? "team member"; return <button key={activeLoan.id} className="button button-small button-quiet" title={`Record return for ${borrowerName}`} onClick={() => openModal({ type: "return-equipment", id: activeLoan.id })}>Return · {borrowerName}</button>; })}{admin && <button className="button button-small button-quiet" onClick={() => openModal({ type: "edit-asset", id: asset.id })}>Edit asset</button>}{manageInventory && <button className="button button-small button-quiet" onClick={() => openModal({ type: "asset-details", id: asset.id })}><ImagePlus size={14} />Manage photo</button>}{isAdministrator && assetLoans.length > 0 && <button className="button button-small button-quiet danger-text" disabled={hasActiveAssetLoan} title={hasActiveAssetLoan ? "Return all current loans before deleting history" : "Delete all borrowing history for this item"} onClick={() => { if (window.confirm(`Delete all ${assetLoans.length} borrowing history record${assetLoans.length === 1 ? "" : "s"} for ${asset.name}? This cannot be undone.`)) void run("delete_equipment_history", { assetId: asset.id }); }}>Delete all history</button>}</div>}
       </section>;
     }} /> : <EmptyState icon={HardDrive} title={selectedCategory === "All" ? "No equipment to show" : `No ${selectedCategory} equipment to show`} detail={manage ? "Add inventory records or adjust your search." : "No equipment loans are linked to your account yet."} />}
@@ -1669,20 +1834,36 @@ function sopBlocksToEditorHtml(blocks: SopContentBlock[], sopId: string) {
     }
     const tag = block.kind === "title" ? "h1" : block.kind === "heading" ? "h2" : block.kind === "subheading" ? "h3" : "p";
     const fontSize = Math.min(48, Math.max(10, block.fontSize));
-    return `<${tag} style="font-size:${fontSize}px">${escapeEditorMarkup(block.text)}</${tag}>`;
+    const content = block.runs?.length ? block.runs.map((run) => {
+      let value = escapeEditorMarkup(run.text);
+      if (run.bold) value = `<strong>${value}</strong>`;
+      if (run.italic) value = `<em>${value}</em>`;
+      if (run.underline) value = `<u>${value}</u>`;
+      return value;
+    }).join("") : escapeEditorMarkup(block.text);
+    return `<${tag} style="font-size:${fontSize}px">${content}</${tag}>`;
   }).join("") || "<p><br></p>";
 }
 function sopEditorHtmlToBlocks(root: HTMLDivElement): SopContentBlock[] {
   const blocks: SopContentBlock[] = [];
   const defaults = { title: 32, heading: 24, subheading: 19, body: 16 };
-  const appendText = (text: string, kind: "title" | "heading" | "subheading" | "body", fontSize: number) => {
+  const appendText = (text: string, kind: "title" | "heading" | "subheading" | "body", fontSize: number, marks: { bold?: boolean; italic?: boolean; underline?: boolean } = {}) => {
     if (!text) return;
     const previous = blocks.at(-1);
-    if (previous && previous.kind !== "image" && previous.kind === kind && previous.fontSize === fontSize) previous.text += text;
-    else blocks.push({ kind, text, fontSize });
+    const marked = Boolean(marks.bold || marks.italic || marks.underline);
+    if (previous && previous.kind !== "image" && previous.kind === kind && previous.fontSize === fontSize) {
+      const previousText = previous.text;
+      previous.text += text;
+      if (previous.runs || marked) {
+        previous.runs ??= [{ text: previousText }];
+        const last = previous.runs.at(-1);
+        if (last && Boolean(last.bold) === Boolean(marks.bold) && Boolean(last.italic) === Boolean(marks.italic) && Boolean(last.underline) === Boolean(marks.underline)) last.text += text;
+        else previous.runs.push({ text, ...(marks.bold ? { bold: true } : {}), ...(marks.italic ? { italic: true } : {}), ...(marks.underline ? { underline: true } : {}) });
+      }
+    } else blocks.push({ kind, text, fontSize, ...(marked ? { runs: [{ text, ...marks }] } : {}) });
   };
-  const walk = (node: Node, kind: "title" | "heading" | "subheading" | "body", fontSize: number) => {
-    if (node.nodeType === Node.TEXT_NODE) { appendText(node.textContent ?? "", kind, fontSize); return; }
+  const walk = (node: Node, kind: "title" | "heading" | "subheading" | "body", fontSize: number, marks: { bold?: boolean; italic?: boolean; underline?: boolean } = {}) => {
+    if (node.nodeType === Node.TEXT_NODE) { appendText(node.textContent ?? "", kind, fontSize, marks); return; }
     if (!(node instanceof HTMLElement)) return;
     if (node.tagName === "IMG" && node.dataset.iacSopImage === "true") {
       const image = node as HTMLImageElement;
@@ -1691,12 +1872,13 @@ function sopEditorHtmlToBlocks(root: HTMLDivElement): SopContentBlock[] {
       if (Boolean(path) !== Boolean(dataUrl)) blocks.push({ kind: "image", ...(path ? { path } : { dataUrl }), alt: image.alt });
       return;
     }
-    if (node.tagName === "BR") { appendText("\n", kind, fontSize); return; }
+    if (node.tagName === "BR") { appendText("\n", kind, fontSize, marks); return; }
     const nextKind = node.tagName === "H1" ? "title" : node.tagName === "H2" ? "heading" : node.tagName === "H3" ? "subheading" : kind;
     const parsedSize = Number.parseFloat(node.style.fontSize);
     const nextSize = Number.isFinite(parsedSize) ? Math.min(48, Math.max(10, Math.round(parsedSize))) : node.tagName.startsWith("H") ? defaults[nextKind] : fontSize;
+    const nextMarks = { bold: marks.bold || ["B", "STRONG"].includes(node.tagName), italic: marks.italic || ["I", "EM"].includes(node.tagName), underline: marks.underline || node.tagName === "U" };
     if (["P", "DIV", "H1", "H2", "H3", "LI"].includes(node.tagName) && blocks.length && blocks.at(-1)?.kind !== "image") appendText("\n", nextKind, nextSize);
-    for (const child of Array.from(node.childNodes)) walk(child, nextKind, nextSize);
+    for (const child of Array.from(node.childNodes)) walk(child, nextKind, nextSize, nextMarks);
   };
   for (const child of Array.from(root.childNodes)) walk(child, "body", 16);
   return blocks.filter((block) => block.kind === "image" || Boolean(block.text.trim()));
@@ -1704,7 +1886,9 @@ function sopEditorHtmlToBlocks(root: HTMLDivElement): SopContentBlock[] {
 function RichSopEditor({ mode, sopId, initialBlocks }: { mode: SessionContext["mode"]; sopId?: string; initialBlocks: SopContentBlock[] }) {
   const [blocks, setBlocks] = useState<SopContentBlock[]>(initialBlocks);
   const [uploading, setUploading] = useState(false);
+  const [importingDocument, setImportingDocument] = useState(false);
   const [error, setError] = useState("");
+  const [importNote, setImportNote] = useState("");
   const editorRef = useRef<HTMLDivElement>(null);
   const savedSelection = useRef<Range | null>(null);
   const [initialHtml] = useState(() => sopBlocksToEditorHtml(initialBlocks, sopId ?? "draft"));
@@ -1755,6 +1939,50 @@ function RichSopEditor({ mode, sopId, initialBlocks }: { mode: SessionContext["m
     } catch (cause) { setError(cause instanceof Error ? cause.message : "This image could not be added."); }
     finally { setUploading(false); }
   };
+  const importWordDocument = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.currentTarget.files?.[0]; event.currentTarget.value = "";
+    if (!file) return;
+    setError(""); setImportNote("");
+    if (!file.name.toLowerCase().endsWith(".docx")) { setError("Choose a Word .docx file. Older .doc and PDF files are not supported for editable import."); return; }
+    if (file.size < 1 || file.size > 20 * 1024 * 1024) { setError("Choose a .docx file under 20 MB."); return; }
+    if (blocks.length && !window.confirm("Importing a Word file will replace the current SOP content in this editor. Continue?")) return;
+    setImportingDocument(true);
+    try {
+      const mammothModule = await import("mammoth");
+      const mammoth = mammothModule.default ?? mammothModule;
+      const result = await mammoth.convertToHtml({ arrayBuffer: await file.arrayBuffer() }, { styleMap: [
+        "p[style-name='Title'] => h1.doc-title:fresh",
+        "p[style-name='Subtitle'] => h2.doc-subtitle:fresh",
+      ] });
+      const importedBlocks = sopHtmlToEditableBlocks(result.value);
+      let importedImages = 0;
+      let skippedImages = 0;
+      const savedBlocks: SopContentBlock[] = [];
+      for (const block of importedBlocks) {
+        if (block.kind !== "image" || !block.dataUrl) { savedBlocks.push(block); continue; }
+        const imageResponse = await fetch(block.dataUrl);
+        const imageBlob = await imageResponse.blob();
+        if (imageBlob.size < 1 || imageBlob.size > 15 * 1024 * 1024 || !["image/jpeg", "image/png", "image/webp", "image/gif"].includes(imageBlob.type)) { skippedImages += 1; continue; }
+        if (mode === "demo") {
+          if (imageBlob.size > 2_000_000) { skippedImages += 1; continue; }
+          savedBlocks.push(block); importedImages += 1; continue;
+        }
+        const extension = ({ "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif" } as Record<string, string>)[imageBlob.type];
+        const imageFile = new File([imageBlob], `word-image-${importedImages + 1}.${extension}`, { type: imageBlob.type });
+        const form = new FormData(); form.append("file", imageFile); form.append("sopId", sopId ?? "draft");
+        const response = await fetch("/api/sops/media", { method: "POST", cache: "no-store", body: form });
+        const upload = await readApiJson<{ path?: string; error?: string }>(response);
+        if (!response.ok || !upload.path) throw new Error(upload.error ?? "An image from the Word document could not be uploaded.");
+        savedBlocks.push({ kind: "image", path: upload.path, alt: block.alt }); importedImages += 1;
+      }
+      if (!savedBlocks.some((block) => block.kind !== "image" && block.text.trim())) throw new Error("No readable text was found in that Word document.");
+      setBlocks(savedBlocks);
+      if (editorRef.current) editorRef.current.innerHTML = sopBlocksToEditorHtml(savedBlocks, sopId ?? "draft");
+      const warningCount = result.messages.filter((message) => message.type === "warning").length;
+      setImportNote(`Imported “${file.name}” as editable SOP text${importedImages ? ` with ${importedImages} image${importedImages === 1 ? "" : "s"}` : ""}.${skippedImages ? ` ${skippedImages} unsupported or oversized image${skippedImages === 1 ? " was" : "s were"} skipped.` : ""} ${warningCount ? `${warningCount} document detail${warningCount === 1 ? " was" : "s were"} simplified during import. ` : ""}Headings and bold/italic formatting are preserved; page layout may reflow in the SOP viewer.`);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "This Word document could not be imported."); }
+    finally { setImportingDocument(false); }
+  };
   const insertEditorImage = (block: Extract<SopContentBlock, { kind: "image" }>) => {
     const editor = editorRef.current;
     if (!editor) return;
@@ -1777,18 +2005,31 @@ function RichSopEditor({ mode, sopId, initialBlocks }: { mode: SessionContext["m
     document.execCommand("insertText", false, event.clipboardData.getData("text/plain"));
     syncEditor();
   };
-  return <section className="rich-sop-editor"><div className="rich-sop-toolbar" aria-label="Format procedure text"><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("h1")}>Title</button><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("h2")}>Heading</button><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("h3")}>Subheading</button><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("p")}>Body text</button><label className="rich-sop-font-size"><span>Font size</span><select aria-label="Font size" defaultValue="16" onMouseDown={rememberSelection} onChange={applyFontSize}>{[10,12,14,16,18,20,24,28,32,40,48].map((size) => <option value={size} key={size}>{size} px</option>)}</select></label><label className="rich-sop-image-button" onMouseDown={rememberSelection}><ImagePlus size={15} />{uploading ? "Uploading…" : "Insert image"}<input type="file" accept="image/jpeg,image/png,image/webp,image/gif" onClick={rememberSelection} onChange={uploadImage} disabled={uploading} /></label></div>
+  return <section className="rich-sop-editor"><div className="rich-sop-toolbar" aria-label="Format procedure text"><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("h1")}>Title</button><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("h2")}>Heading</button><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("h3")}>Subheading</button><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("p")}>Body text</button><button type="button" title="Bold" aria-label="Bold" onMouseDown={(event) => event.preventDefault()} onClick={() => { editorRef.current?.focus(); document.execCommand("bold"); syncEditor(); }}><strong>B</strong></button><button type="button" title="Italic" aria-label="Italic" onMouseDown={(event) => event.preventDefault()} onClick={() => { editorRef.current?.focus(); document.execCommand("italic"); syncEditor(); }}><em>I</em></button><label className="rich-sop-font-size"><span>Font size</span><select aria-label="Font size" defaultValue="16" onMouseDown={rememberSelection} onChange={applyFontSize}>{[10,12,14,16,18,20,24,28,32,40,48].map((size) => <option value={size} key={size}>{size} px</option>)}</select></label><label className="rich-sop-image-button" onMouseDown={rememberSelection}><ImagePlus size={15} />{uploading ? "Uploading…" : "Insert image"}<input type="file" accept="image/jpeg,image/png,image/webp,image/gif" onClick={rememberSelection} onChange={uploadImage} disabled={uploading || importingDocument} /></label><label className="rich-sop-image-button rich-sop-document-button"><FileText size={15} />{importingDocument ? "Importing…" : "Import Word .docx"}<input type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" onChange={importWordDocument} disabled={uploading || importingDocument} /></label></div>
     <div ref={editorRef} className="rich-sop-canvas" contentEditable suppressContentEditableWarning role="textbox" aria-label="Full SOP procedure editor" aria-multiline="true" dangerouslySetInnerHTML={{ __html: initialHtml }} onInput={() => { setError(""); syncEditor(); }} onMouseUp={rememberSelection} onKeyUp={rememberSelection} onPaste={onEditorPaste} />
-    <p className="rich-sop-editor-help">Write the entire procedure in one editor. Select text to resize it. Use the toolbar for titles and headings; insert images at the current cursor. Select an image and press Backspace to remove it.</p>
+    <p className="rich-sop-editor-help">Write the entire procedure in one editor, or import a Word .docx file as editable text. Heading levels create a numbered outline in the SOP reader. Bold, italic, font sizes, and pictures are supported; page layout may reflow.</p>
     <input type="hidden" name="richContent" value={JSON.stringify(blocks)} />
     {error && <small role="alert" className="rich-sop-error">{error}</small>}
+    {importNote && <small className="rich-sop-import-note">{importNote}</small>}
     {!blocks.length && <div className="rich-sop-empty">Write instructions or insert an image in the procedure editor.</div>}</section>;
 }
 function SopRichContentView({ sop }: { sop: AppData["sops"][number] }) {
   const [expanded, setExpanded] = useState(false);
   const blocks = defaultSopContent(sop);
+  const outline = buildSopOutline(blocks);
+  const outlineById = new Map(outline.map((item) => [item.id, item]));
   const visible = expanded ? blocks : blocks.slice(0, 6);
-  return <><div className="sop-rich-reader">{visible.map((block, index) => block.kind === "image" ? <div className="sop-rich-reader-image" key={`sop-image-${index}`}><NextImage unoptimized src={sopImageSource(block, sop.id)} alt={block.alt || "Procedure image"} width={920} height={560} /></div> : <div className={`sop-rich-reader-text sop-rich-${block.kind}`} style={{ fontSize: `${block.fontSize}px` }} key={`sop-text-${index}`}>{block.text}</div>)}</div>{blocks.length > 6 && <button type="button" className="button button-small button-quiet sop-show-more" onClick={() => setExpanded((value) => !value)}>{expanded ? "Show less" : `Show more (${blocks.length - 6} sections)`}</button>}</>;
+  const jumpToSection = (id: string) => {
+    setExpanded(true);
+    window.setTimeout(() => document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" }), 40);
+  };
+  return <><div className="sop-reader-layout">{outline.length > 0 && <nav className="sop-outline" aria-label="SOP sections"><strong>On this page</strong>{outline.map((item) => <button type="button" className={item.level === 2 ? "sop-outline-subsection" : ""} key={item.id} onClick={() => jumpToSection(item.id)}><span>{item.number}</span><span>{item.title}</span></button>)}</nav>}<div className="sop-rich-reader">{visible.map((block, index) => {
+    if (block.kind === "image") return <div className="sop-rich-reader-image" key={`sop-image-${index}`}><NextImage unoptimized src={sopImageSource(block, sop.id)} alt={block.alt || "Procedure image"} width={920} height={560} /></div>;
+    const sectionId = block.kind === "heading" || block.kind === "subheading" ? `sop-section-${index}` : undefined;
+    const sectionNumber = sectionId ? outlineById.get(sectionId)?.number : undefined;
+    const content = block.runs?.length ? block.runs.map((run, runIndex) => <span key={`run-${runIndex}`} className="sop-rich-inline-run" style={{ fontWeight: run.bold ? 750 : undefined, fontStyle: run.italic ? "italic" : undefined, textDecoration: run.underline ? "underline" : undefined }}>{run.text}</span>) : block.text;
+    return <div id={sectionId} className={`sop-rich-reader-text sop-rich-${block.kind}`} style={{ fontSize: `${block.fontSize}px` }} key={`sop-text-${index}`}>{sectionNumber && <span className="sop-rich-section-number">{sectionNumber} </span>}{content}</div>;
+  })}</div></div>{blocks.length > 6 && <button type="button" className="button button-small button-quiet sop-show-more" onClick={() => setExpanded((value) => !value)}>{expanded ? "Show less" : `Show more (${blocks.length - 6} sections)`}</button>}</>;
 }
 
 function SopPage({ data, user, searchMatch, openModal, run }: { data: AppData; user: Profile; searchMatch: (value: string) => boolean; openModal: (state: ModalState) => void; run: (action: string, payload?: Record<string, unknown>) => Promise<void> }) {
@@ -1914,26 +2155,20 @@ function NotificationsPage({ data, user, run, currentTime }: { data: AppData; us
   const manager = hasManagerAccess(user.accessRoles, user.role);
   const [showAll, setShowAll] = useState(false);
   const [managerView, setManagerView] = useState<"received" | "sent">("received");
-  const managerCutoff = currentTime - 24 * 60 * 60 * 1000;
-  const readCutoff = currentTime - 30 * 60 * 1000;
-  const notifications = data.notifications.filter((item) => {
-    if (manager && Date.parse(item.date) < managerCutoff) return false;
-    if (manager) {
-      if (managerView === "sent" ? item.senderId !== user.id || item.userId === user.id : item.userId !== user.id) return false;
-    } else if (item.userId !== user.id) return false;
-    if (item.read && Date.parse(item.readAt ?? item.date) < readCutoff) return false;
-    return manager && managerView === "received" ? showAll || !item.read : true;
-  }).sort((a, b) => b.date.localeCompare(a.date));
+  const notifications = data.notifications.filter((item) => isNotificationVisible(item, { manager, managerView, userId: user.id, showAll, now: currentTime })).sort((a, b) => b.date.localeCompare(a.date));
+  const unreadMarkableCount = notifications.filter((item) => !item.read && !item.href.startsWith("time-alarm:")).length;
+  const sentReadCount = notifications.filter((item) => item.read).length;
   const viewTitle = manager ? managerView === "sent" ? "Notifications sent" : "Notifications received" : "Team notifications";
   const viewDetail = manager
-    ? managerView === "sent" ? "Updates you sent to team members, with their recent read status." : "Updates sent to you, including new incidents and completed checklist work."
+    ? managerView === "sent" ? "Sent updates stay here until you clear the read ones. Unread updates remain visible." : "Updates sent to you, including new incidents and completed checklist work."
     : "Notifications stay visible for 30 minutes after you read them. Unread updates remain here until you read them.";
   return <>
     <PageIntro title={viewTitle} detail={viewDetail} />
     {manager && <div className="filter-row notification-page-tabs"><div className="segmented-control" role="tablist" aria-label="Notification inbox">
       <button type="button" className={managerView === "received" ? "selected" : ""} role="tab" aria-selected={managerView === "received"} onClick={() => { setManagerView("received"); setShowAll(false); }}>Received</button>
       <button type="button" className={managerView === "sent" ? "selected" : ""} role="tab" aria-selected={managerView === "sent"} onClick={() => { setManagerView("sent"); setShowAll(false); }}>Sent</button>
-    </div>{managerView === "received" && <button className={`button button-small ${showAll ? "button-primary" : "button-quiet"}`} onClick={() => setShowAll((value) => !value)}>{showAll ? "Show unread only" : "Read receipts"}</button>}</div>}
+    </div>{managerView === "received" ? <div className="notification-page-actions">{unreadMarkableCount > 0 && <button type="button" className="button button-small button-quiet" onClick={() => void run("mark_all_notifications_read")}>Mark all as read</button>}<button className={`button button-small ${showAll ? "button-primary" : "button-quiet"}`} onClick={() => setShowAll((value) => !value)}>{showAll ? "Show unread only" : "Read receipts"}</button></div> : <div className="notification-page-actions"><button type="button" className="button button-small button-quiet" disabled={!sentReadCount} onClick={() => { if (window.confirm(`Clear ${sentReadCount} read notification${sentReadCount === 1 ? "" : "s"} you sent? Unread notifications will stay.`)) void run("clear_read_sent_notifications"); }}>Clear read ones{sentReadCount ? ` · ${sentReadCount}` : ""}</button></div>}</div>}
+    {!manager && unreadMarkableCount > 0 && <div className="notification-page-actions notification-page-actions-simple"><button type="button" className="button button-small button-quiet" onClick={() => void run("mark_all_notifications_read")}>Mark all as read</button></div>}
     {notifications.length ? <ShowMoreList items={notifications} className="notification-list" initialCount={8} renderItem={(item) => {
       const recipient = data.profiles.find((profile) => profile.id === item.userId);
       const alarmId = item.href.startsWith("time-alarm:") ? item.href.slice("time-alarm:".length) : "";
@@ -1948,7 +2183,7 @@ function NotificationsPage({ data, user, run, currentTime }: { data: AppData; us
         </span>
         {canCompleteAlarm ? <button type="button" className="button button-small button-primary" onClick={() => void run("complete_time_alarm", { alarmId })}>Task completed</button> : canMarkRead ? <button type="button" className="button button-small button-quiet" onClick={() => void run("mark_notification_read", { notificationId: item.id })}>Mark read</button> : item.read ? <CheckCircle2 size={15} aria-label="Read" /> : <span className="notification-unread-dot" />}
       </article>;
-    }} /> : <EmptyState icon={Bell} title={manager ? managerView === "sent" ? "No notifications sent" : showAll ? "No notifications received" : "You're all caught up" : "You're all caught up"} detail={manager && managerView === "sent" ? "Notifications created by your team actions will appear here." : manager && showAll ? "New incidents, completed checklist work, and other updates sent to you will appear here." : "New event, checklist, incident, and equipment updates will appear here."} />}
+    }} /> : <EmptyState icon={Bell} title={manager ? managerView === "sent" ? "No sent notifications to show" : showAll ? "No notifications received" : "You're all caught up" : "You're all caught up"} detail={manager && managerView === "sent" ? "New updates you send appear here and stay until you clear read ones." : manager && showAll ? "New incidents, completed checklist work, and other updates sent to you will appear here." : "New event, checklist, incident, and equipment updates will appear here."} />}
   </>;
 }
 
@@ -2081,7 +2316,7 @@ function Modal({ state, data, user, context, onClose, openModal, onSubmit, run, 
   const categoryKind = state.id as keyof NonNullable<AppData["categories"]>;
   const categoryOptions = categoryKind === "checklists" ? phaseOptions(data) : data.categories?.[categoryKind] ?? categoryDefaults[categoryKind] ?? [];
   const fixedChecklistPhases = categoryKind === "checklists";
-   return <div className={`modal-backdrop ${state.type === "event-report" ? "event-report-backdrop" : ""} ${state.type === "read-sop" ? "sop-reading-backdrop" : ""}`} onMouseDown={(event) => { if (event.currentTarget === event.target) onClose(); }}><section className={`modal-dialog ${state.type === "read-sop" ? "modal-sop-reading" : ""} ${state.type === "asset-details" ? "modal-asset-details" : ""} ${state.type === "event-report" ? "modal-event-report" : ""}`} role="dialog" aria-modal="true" aria-labelledby="modal-title"><div className="modal-head"><div><span className="eyebrow">IAC MEDIA OPERATIONS</span><h2 id="modal-title">{title[state.type] ?? "Details"}</h2></div><button className="icon-button" onClick={onClose} aria-label="Close dialog"><X size={19} /></button></div>
+   return <div className={`modal-backdrop ${state.type === "event-report" ? "event-report-backdrop" : ""} ${state.type === "read-sop" ? "sop-reading-backdrop" : ""} ${state.type === "asset-details" ? "modal-backdrop-asset-details" : ""}`} onMouseDown={(event) => { if (event.currentTarget === event.target) onClose(); }}><section className={`modal-dialog ${state.type === "read-sop" ? "modal-sop-reading" : ""} ${state.type === "asset-details" ? "modal-asset-details" : ""} ${state.type === "event-report" ? "modal-event-report" : ""}`} role="dialog" aria-modal="true" aria-labelledby="modal-title"><div className="modal-head"><div><span className="eyebrow">IAC MEDIA OPERATIONS</span><h2 id="modal-title">{title[state.type] ?? "Details"}</h2></div><button className="icon-button" onClick={onClose} aria-label="Close dialog"><X size={19} /></button></div>
     {state.type === "asset-details" && asset && <div className="asset-details-content"><div className="asset-details-summary"><span className="asset-code">{asset.assetCode} · {asset.category}</span><div className="asset-detail-meta"><span><small>LOCATION</small><strong>{asset.location || "Not recorded"}</strong></span><span><small>CONDITION</small><strong>{asset.condition}</strong></span><span><small>QUANTITY</small><strong>{asset.quantity ?? 1}</strong></span><span><small>MODEL</small><strong>{asset.model || "Not recorded"}</strong></span></div>{asset.notes && <p>{asset.notes}</p>}</div><EquipmentPhotoManager asset={asset} canManage={can(user.accessRoles ?? user.role, "manage_equipment_inventory")} mode={context.mode} onChange={onPhotoChange} /></div>}
     {state.type === "profile" && <div className="profile-modal-content"><div className="profile-identity"><ProfileAvatar name={user.fullName} src={user.avatarUrl} className="avatar profile-dialog-avatar" /><span><strong>{user.fullName}</strong><small>{user.role} · {user.email || "Local account"}</small></span></div><form onSubmit={onSubmit("profile_update")} className="modal-form profile-modal-form"><Field label="Username" name="username" required defaultValue={user.username ?? ""} /><ProfilePhotoField name="avatarUrl" personName={user.fullName} initialValue={user.avatarUrl} /><div className="modal-help">You can update your username and profile picture here. Your name and team role are managed by the administrator.</div><ModalActions onClose={onClose} primary="Save profile" /></form><div className="profile-password-heading"><strong>Change password</strong><small>Your current password is never shown to the administrator or stored as readable text.</small></div><form onSubmit={onSubmit("profile_change_password")} className="modal-form profile-modal-form"><Field label="Current password" name="currentPassword" type="password" autoComplete="current-password" required /><div className="form-grid"><Field label="New password" name="newPassword" type="password" autoComplete="new-password" required minLength={4} /><Field label="Confirm new password" name="confirmPassword" type="password" autoComplete="new-password" required minLength={4} /></div><div className="modal-help">Use at least 4 characters. If you do not know your current password, ask the administrator to set a replacement first.</div><ModalActions onClose={onClose} primary="Change password" /></form></div>}
     {state.type === "manage-categories" && <div className="modal-form">{!fixedChecklistPhases && <form onSubmit={onSubmit("add_category")}><input type="hidden" name="categoryType" value={state.id ?? ""} /><Field label="Add a category" name="category" required minLength={2} placeholder="Category name" /><ModalActions onClose={onClose} primary="Add category" /></form>}{fixedChecklistPhases && <div className="modal-help">The five program phases are fixed. Use the arrows to choose their order.</div>}<div className="category-admin-list">{categoryOptions.map((category, index) => <div className="category-admin-row" key={category}><span>{category}</span><div className="category-admin-actions"><button className="icon-button" type="button" title="Move up" aria-label={`Move ${category} up`} disabled={index === 0} onClick={() => void run("reorder_categories", { categoryType: state.id, categories: categoryOptions.map((item, itemIndex) => itemIndex === index ? categoryOptions[index - 1] : itemIndex === index - 1 ? category : item) })}><ChevronDown className="category-move-up" size={14} /></button><button className="icon-button" type="button" title="Move down" aria-label={`Move ${category} down`} disabled={index === categoryOptions.length - 1} onClick={() => void run("reorder_categories", { categoryType: state.id, categories: categoryOptions.map((item, itemIndex) => itemIndex === index ? categoryOptions[index + 1] : itemIndex === index + 1 ? category : item) })}><ChevronDown size={14} /></button>{!fixedChecklistPhases && <form onSubmit={onSubmit("delete_category")}><input type="hidden" name="categoryType" value={state.id ?? ""} /><input type="hidden" name="category" value={category} /><button className="button button-small button-quiet" type="submit" title="Remove category" aria-label={`Remove ${category}`}><Trash2 size={14} />Remove</button></form>}</div></div>)}</div>{!fixedChecklistPhases && <div className="modal-help">Use the arrows to set the order. Removing a category keeps existing records unchanged; it only removes the option for new records.</div>}<div className="modal-actions"><button type="button" className="button button-quiet" onClick={onClose}>Done</button></div></div>}
@@ -2094,10 +2329,10 @@ function Modal({ state, data, user, context, onClose, openModal, onSubmit, run, 
     {state.type === "create-checklist-item" && <form onSubmit={onSubmit("create_checklist_item")} className="modal-form"><div className="form-grid"><Field label="Team member" name="userId" as="select" required options={people.map((item) => ({ value: item.id, label: `${item.fullName} · ${item.jobTitle || item.role}` }))} /><Field label="Event" name="eventId" as="select" required options={eventOptions.map((item) => ({ value: item.id, label: `${item.title} · ${displayDate(item.date)}` }))} /></div><Field label="Program phase" name="programPhase" as="select" required options={phaseOptions(data).map((phase) => ({ value: phase, label: phase }))} defaultValue={normalizeChecklistProgramPhase(eventOptions[0]?.programPhase) ?? phaseOptions(data)[0]} /><Field label="Checklist item" name="label" required minLength={2} placeholder="e.g. Confirm camera feed and framing" /><CheckboxField name="required" label="Required before the event" checked /><div className="modal-help">This checklist item appears only to the selected member and the administrator.</div><ModalActions onClose={onClose} primary="Add checklist item" /></form>}
     {state.type === "edit-checklist-item" && checklistItem && <form onSubmit={onSubmit("update_checklist_item")} className="modal-form"><input type="hidden" name="itemId" value={checklistItem.id} /><div className="context-callout"><ClipboardCheck size={17} /><span><strong>{checklistPerson?.fullName ?? "Team member"}</strong><small>{checklistPerson?.jobTitle ?? checklistPerson?.role ?? "Production role"} · {checklistEvent?.title ?? "Event"}</small></span></div><Field label="Checklist item" name="label" required minLength={2} defaultValue={checklistItem.label} /><Field label="Program phase" name="programPhase" as="select" required options={phaseOptions(data).map((phase) => ({ value: phase, label: phase }))} defaultValue={checklistItem.programPhase ?? phaseOptions(data)[0]} /><CheckboxField name="required" label="Required before the event" checked={checklistItem.required} /><div className="modal-help">Editing the wording or requirement keeps the current completion status. Required incomplete tasks turn urgent when the event moves to a later phase.</div><ModalActions onClose={onClose} primary="Save checklist item" /></form>}
     {state.type === "delete-checklist-item" && checklistItem && <form onSubmit={onSubmit("delete_checklist_item")} className="modal-form"><input type="hidden" name="itemId" value={checklistItem.id} /><div className="context-callout danger-callout"><Trash2 size={17} /><span><strong>{checklistItem.label}</strong><small>{checklistPerson?.fullName ?? "Assigned member"} · {checklistEvent?.title ?? "Event"}</small></span></div><p className="review-copy">This removes the item from the assigned member’s checklist.</p><ModalActions onClose={onClose} primary="Remove checklist item" /></form>}
-      {state.type === "invite-member" && <form onSubmit={onSubmit("team_invite")} className="modal-form"><label className="form-field"><span>Start with one of the team positions you gave me</span><select name="teamPreset" defaultValue="" onChange={(event) => { const preset = teamInvitePresets.find((item) => item.id === event.currentTarget.value); const form = event.currentTarget.form; if (!preset || !form) return; (form.elements.namedItem("fullName") as HTMLInputElement).value = preset.fullName; (form.elements.namedItem("username") as HTMLInputElement).value = preset.username; for (const input of form.querySelectorAll<HTMLInputElement>(`input[name="productionRoles"]`)) input.checked = preset.productionRoles.includes(input.value); for (const input of form.querySelectorAll<HTMLInputElement>(`input[name="accessRoles"]`)) input.checked = preset.accessRoles.includes(input.value as AppRole); }}><option value="">Choose a person or enter details below</option>{teamInvitePresets.filter((preset) => actorIsAdministrator || preset.id !== "jaafar").map((preset) => <option value={preset.id} key={preset.id}>{preset.fullName} · {preset.productionRoles.join(" · ")}</option>)}</select></label><div className="form-grid"><Field label="Full name" name="fullName" required placeholder="Team member name" /><Field label="Username" name="username" required placeholder="first.last" />{context.mode === "supabase" && <Field label="Sign-in email" name="email" type="email" required placeholder="name@example.org" />}</div><div className="form-grid"><ProductionRoleFields selected={["Videography"]} roles={data.categories?.productionRoles ?? productionPositions} /><AccessRoleFields selected={["Videographer"]} includeAdministrator={actorIsAdministrator} /></div><ProfilePhotoField name="avatarUrl" personName="New team member" /><div className="modal-help">{context.mode === "demo" ? "A temporary password is generated and shown once after saving. Share it privately; the admin can reset it any time." : "The person receives a secure password setup email. The administrator can reset their password later."}</div><ModalActions onClose={onClose} primary={context.mode === "demo" ? "Create account" : "Send invitation"} /></form>}
+      {state.type === "invite-member" && <form onSubmit={onSubmit("team_invite")} className="modal-form"><label className="form-field"><span>Start with one of the team positions you gave me</span><select name="teamPreset" defaultValue="" onChange={(event) => { const preset = teamInvitePresets.find((item) => item.id === event.currentTarget.value); const form = event.currentTarget.form; if (!preset || !form) return; (form.elements.namedItem("fullName") as HTMLInputElement).value = preset.fullName; (form.elements.namedItem("username") as HTMLInputElement).value = preset.username; for (const input of form.querySelectorAll<HTMLInputElement>(`input[name="productionRoles"]`)) input.checked = preset.productionRoles.includes(input.value); for (const input of form.querySelectorAll<HTMLInputElement>(`input[name="accessRoles"]`)) input.checked = preset.accessRoles.includes(input.value as AppRole); }}><option value="">Choose a person or enter details below</option>{teamInvitePresets.filter((preset) => actorIsAdministrator || preset.id !== "jaafar").map((preset) => <option value={preset.id} key={preset.id}>{preset.fullName} · {preset.productionRoles.join(" · ")}</option>)}</select></label><div className="form-grid"><Field label="Full name" name="fullName" required placeholder="Team member name" /><Field label="Username" name="username" required placeholder="first.last" /><Field label="Phone number" name="phoneNumber" type="tel" placeholder="Optional" />{context.mode === "supabase" && <Field label="Sign-in email" name="email" type="email" required placeholder="name@example.org" />}</div><div className="form-grid"><ProductionRoleFields selected={["Videography"]} roles={data.categories?.productionRoles ?? productionPositions} /><AccessRoleFields selected={["Videographer"]} includeAdministrator={actorIsAdministrator} /></div><ProfilePhotoField name="avatarUrl" personName="New team member" /><div className="modal-help">{context.mode === "demo" ? "A temporary password is generated and shown once after saving. Share it privately; the admin can reset it any time." : "The person receives a secure password setup email. The administrator can reset their password later."}</div><ModalActions onClose={onClose} primary={context.mode === "demo" ? "Create account" : "Send invitation"} /></form>}
      {state.type === "edit-member-roles" && member && <form onSubmit={onSubmit("team_update_roles")} className="modal-form"><input type="hidden" name="memberId" value={member.id} /><p>Choose the app permissions for this account. The account login itself stays unchanged.</p><AccessRoleFields selected={member.accessRoles ?? [member.role]} includeAdministrator={actorIsAdministrator} /><div className="modal-help">Directors can manage non-administrator roles. Only an administrator can grant or remove Administrator access.</div><ModalActions onClose={onClose} primary="Save access roles" /></form>}
-     {state.type === "invite-member" && <form onSubmit={onSubmit("team_invite")} className="modal-form"><label className="form-field"><span>Start with one of the team positions you gave me</span><select name="teamPreset" defaultValue="" onChange={(event) => { const preset = teamInvitePresets.find((item) => item.id === event.currentTarget.value); const form = event.currentTarget.form; if (!preset || !form) return; (form.elements.namedItem("fullName") as HTMLInputElement).value = preset.fullName; (form.elements.namedItem("username") as HTMLInputElement).value = preset.username; for (const input of form.querySelectorAll<HTMLInputElement>(`input[name="productionRoles"]`)) input.checked = preset.productionRoles.includes(input.value); for (const input of form.querySelectorAll<HTMLInputElement>(`input[name="accessRoles"]`)) input.checked = preset.accessRoles.includes(input.value as AppRole); }}><option value="">Choose a person or enter details below</option>{teamInvitePresets.filter((preset) => actorIsAdministrator || preset.id !== "jaafar").map((preset) => <option value={preset.id} key={preset.id}>{preset.fullName} · {preset.productionRoles.join(" · ")}</option>)}</select></label><div className="form-grid"><Field label="Full name" name="fullName" required placeholder="Team member name" /><Field label="Username" name="username" required placeholder="first.last" />{context.mode === "supabase" && <Field label="Sign-in email" name="email" type="email" required placeholder="name@example.org" />}</div><div className="form-grid"><ProductionRoleFields selected={["Videography"]} /><AccessRoleFields selected={["Videographer"]} includeAdministrator={actorIsAdministrator} /></div><ProfilePhotoField name="avatarUrl" personName="New team member" /><div className="modal-help">{context.mode === "demo" ? "A temporary password is generated and shown once after saving. Share it privately; the admin can reset it any time." : "The person receives a secure password setup email. The administrator can reset their password later."}</div><ModalActions onClose={onClose} primary={context.mode === "demo" ? "Create account" : "Send invitation"} /></form>}
-     {state.type === "edit-member" && member && <form onSubmit={onSubmit("team_update_member")} className="modal-form"><input type="hidden" name="memberId" value={member.id} /><div className="form-grid"><Field label="Full name" name="fullName" required defaultValue={member.fullName} /><Field label="Username" name="username" required defaultValue={member.username} />{context.mode === "supabase" && <Field label="Sign-in email" name="email" type="email" required defaultValue={member.email} />}</div><div className="form-grid"><ProductionRoleFields selected={selectedProductionRoles(member.jobTitle, data.categories?.productionRoles ?? productionPositions)} roles={data.categories?.productionRoles ?? productionPositions} /><AccessRoleFields selected={member.accessRoles ?? [member.role]} includeAdministrator={actorIsAdministrator} /></div><ProfilePhotoField name="avatarUrl" personName={member.fullName} initialValue={member.avatarUrl} /><CheckboxField name="active" label="Account is active" checked={member.active} /><div className="modal-help">Select every production role this person handles. App access permissions remain separate.</div><div className="modal-help">Only administrators can change administrator accounts or grant administrator access. Directors can manage the other team accounts.</div><ModalActions onClose={onClose} primary="Save account" /></form>}
+     {state.type === "invite-member" && <form onSubmit={onSubmit("team_invite")} className="modal-form"><label className="form-field"><span>Start with one of the team positions you gave me</span><select name="teamPreset" defaultValue="" onChange={(event) => { const preset = teamInvitePresets.find((item) => item.id === event.currentTarget.value); const form = event.currentTarget.form; if (!preset || !form) return; (form.elements.namedItem("fullName") as HTMLInputElement).value = preset.fullName; (form.elements.namedItem("username") as HTMLInputElement).value = preset.username; for (const input of form.querySelectorAll<HTMLInputElement>(`input[name="productionRoles"]`)) input.checked = preset.productionRoles.includes(input.value); for (const input of form.querySelectorAll<HTMLInputElement>(`input[name="accessRoles"]`)) input.checked = preset.accessRoles.includes(input.value as AppRole); }}><option value="">Choose a person or enter details below</option>{teamInvitePresets.filter((preset) => actorIsAdministrator || preset.id !== "jaafar").map((preset) => <option value={preset.id} key={preset.id}>{preset.fullName} · {preset.productionRoles.join(" · ")}</option>)}</select></label><div className="form-grid"><Field label="Full name" name="fullName" required placeholder="Team member name" /><Field label="Username" name="username" required placeholder="first.last" /><Field label="Phone number" name="phoneNumber" type="tel" placeholder="Optional" />{context.mode === "supabase" && <Field label="Sign-in email" name="email" type="email" required placeholder="name@example.org" />}</div><div className="form-grid"><ProductionRoleFields selected={["Videography"]} /><AccessRoleFields selected={["Videographer"]} includeAdministrator={actorIsAdministrator} /></div><ProfilePhotoField name="avatarUrl" personName="New team member" /><div className="modal-help">{context.mode === "demo" ? "A temporary password is generated and shown once after saving. Share it privately; the admin can reset it any time." : "The person receives a secure password setup email. The administrator can reset their password later."}</div><ModalActions onClose={onClose} primary={context.mode === "demo" ? "Create account" : "Send invitation"} /></form>}
+     {state.type === "edit-member" && member && <form onSubmit={onSubmit("team_update_member")} className="modal-form"><input type="hidden" name="memberId" value={member.id} /><div className="form-grid"><Field label="Full name" name="fullName" required defaultValue={member.fullName} /><Field label="Username" name="username" required defaultValue={member.username} /><Field label="Phone number" name="phoneNumber" type="tel" defaultValue={member.phoneNumber ?? ""} />{context.mode === "supabase" && <Field label="Sign-in email" name="email" type="email" required defaultValue={member.email} />}</div><div className="form-grid"><ProductionRoleFields selected={selectedProductionRoles(member.jobTitle, data.categories?.productionRoles ?? productionPositions)} roles={data.categories?.productionRoles ?? productionPositions} /><AccessRoleFields selected={member.accessRoles ?? [member.role]} includeAdministrator={actorIsAdministrator} /></div><ProfilePhotoField name="avatarUrl" personName={member.fullName} initialValue={member.avatarUrl} /><CheckboxField name="active" label="Account is active" checked={member.active} /><div className="modal-help">Select every production role this person handles. App access permissions remain separate.</div><div className="modal-help">Only administrators can change administrator accounts or grant administrator access. Directors can manage the other team accounts.</div><ModalActions onClose={onClose} primary="Save account" /></form>}
     {state.type === "set-member-password" && member && <form onSubmit={onSubmit("team_set_password")} className="modal-form"><input type="hidden" name="memberId" value={member.id} /><PasswordField label="New password" name="password" autoComplete="new-password" minLength={4} /><PasswordField label="Confirm new password" name="confirmPassword" autoComplete="new-password" minLength={4} /><div className="modal-help">Use at least 4 characters. The password is stored as a secure hash and cannot be viewed later. Share the new password privately; the member can change it from their profile after signing in.</div><ModalActions onClose={onClose} primary="Set password" /></form>}
     {state.type === "credential-reveal" && <div className="modal-form credential-reveal"><div className="modal-help">This temporary password is shown only now. Save it and give it to the account owner privately. The administrator can set a replacement any time.</div><label className="form-field"><span>Username</span><input readOnly value={state.username ?? ""} /></label><label className="form-field"><span>Temporary password</span><input readOnly value={state.secret ?? ""} /></label><button type="button" className="button button-primary full-button" onClick={(event) => { void navigator.clipboard.writeText(`Username: ${state.username ?? ""}\nTemporary password: ${state.secret ?? ""}`); event.currentTarget.textContent = "Copied login details"; }}>Copy login details</button><div className="modal-actions"><button type="button" className="button button-quiet" onClick={onClose}>Done</button></div></div>}
     {(state.type === "create-event" || state.type === "edit-event") && <form onSubmit={onSubmit(state.type === "create-event" ? "create_event" : "update_event")} className="modal-form">{event && <input type="hidden" name="eventId" value={event.id} />}<div className="form-grid"><Field label="Event title" name="title" required placeholder="e.g. Friday Community Program" defaultValue={event?.title} /><Field label="Category" name="category" as="select" required options={data.categories?.events?.length ? data.categories.events : categoryDefaults.events} defaultValue={event?.category ?? "General"} /><Field label="Date" name="date" type="date" required defaultValue={event?.date} /><Field label="Venue" name="venue" required placeholder="Room or hall" defaultValue={event?.venue ?? "To be confirmed"} /><Field label="Start time" name="startTime" type="time" defaultValue={event?.startTime} /><Field label="End time" name="endTime" type="time" defaultValue={event?.endTime} /><Field label="Setup / arrival time" name="setupTime" type="time" defaultValue={event?.setupTime} /><Field label="Event lead" name="leadId" as="select" options={[{ value: "none", label: "Unassigned" }, ...people.map((item) => ({ value: item.id, label: `${item.fullName} · ${item.jobTitle || item.role}` }))]} defaultValue={event ? event.leadId || "none" : user.id} /></div><CrewAssignmentFields profiles={people} selectedIds={event ? data.assignments.filter((item) => item.eventId === event.id).map((item) => item.userId) : people.map((item) => item.id)} /><Field label="Description" name="description" as="textarea" placeholder="Production overview and event purpose" defaultValue={event?.description} /><div className="checkbox-row"><CheckboxField name="livestream" label="Livestream required" checked={event?.livestream ?? false} /><CheckboxField name="recording" label="Recording required" checked={event?.recording ?? false} /><CheckboxField name="photography" label="Photography required" checked={event?.photography ?? false} /></div>{event && <div className="modal-help">Current coverage: {[event.livestream && "Livestream", event.recording && "Recording", event.photography && "Photography"].filter(Boolean).join(" · ") || "Standard"}. Recheck these options if updating the event.</div>}<Field label="Public event information" name="publicInfo" as="textarea" placeholder="Information appropriate for event attendees" defaultValue={event?.publicInfo} /><Field label="Private production notes" name="privateNotes" as="textarea" placeholder="Internal instructions visible to authorized media staff" defaultValue={event?.privateNotes} /><ModalActions onClose={onClose} primary={event ? "Save event changes" : "Save draft event"} /></form>}
@@ -2113,7 +2348,7 @@ function Modal({ state, data, user, context, onClose, openModal, onSubmit, run, 
     {state.type === "return-equipment" && <form onSubmit={onSubmit("return_equipment")} className="modal-form"><div className="context-callout"><ArrowDownToLine size={17} /><span><strong>Inspect before completing return</strong><small>{loanAsset?.name ?? "Equipment"} · {loan?.quantity ?? 1} unit{(loan?.quantity ?? 1) === 1 ? "" : "s"} · borrowed by {loanBorrower?.fullName ?? "team member"}</small></span></div><Field label="Return condition" name="condition" as="select" required options={["Good", "Needs service", "Damaged"]} /><Field label="Inspection notes" name="notes" as="textarea" placeholder="Record visible damage, missing accessories, or maintenance needs" /><div className="modal-help">Recording the return closes this person’s loan and updates the equipment’s availability.</div><ModalActions onClose={onClose} primary="Record return" /></form>}
     {state.type === "read-sop" && sop && <div className="sop-detail"><div className="sop-detail-meta"><StatusPill tone={sop.status === "Published" ? "success" : "warning"}>{sop.status}</StatusPill><span>{sop.category} · v{sop.version}</span>{sop.reviewRequired && <span className="danger-text">Requires IAC technical review</span>}</div>{sop.summary && <p className="sop-purpose">{sop.summary}</p>}<SopRichContentView sop={sop} />{sop.reviewRequired && <div className="sop-review-warning"><AlertTriangle size={16} />This draft requires local technical review before it can be used as an approved procedure.</div>}{hasManagerAccess(user.accessRoles, user.role) && <div className="sop-reader-actions"><button type="button" className="button button-quiet" onClick={() => openModal({ type: "edit-sop", id: sop.id })}>Edit SOP</button>{sop.status === "Draft" && <button type="button" className="button button-primary sop-publish-button" onClick={() => openModal({ type: "publish-sop", id: sop.id })}>Review & publish</button>}</div>}</div>}
     {state.type === "event-report" && event && hasManagerAccess(user.accessRoles, user.role) && <div className="event-report-content"><div className="event-report-toolbar"><span>Generated {formatStamp(new Date().toISOString())}</span><button type="button" className="button button-primary" onClick={() => window.print()}><FileText size={15} />Print / save PDF</button></div><div className="event-report-summary"><div><small>EVENT</small><strong>{event.title}</strong></div><div><small>DATE & VENUE</small><strong>{displayDate(event.date)} · {event.venue}</strong></div><div><small>PROGRAM START</small><strong>{event.startedAt ? formatStamp(event.startedAt) : "Not started"}</strong></div><div><small>PROGRAM END</small><strong>{event.endedAt ? formatStamp(event.endedAt) : "Not ended"}</strong></div></div><section className="event-report-section"><h3>Attendance · {eventCrew.filter((item) => item.response === "Accepted").length} confirmed of {eventCrew.length} assigned</h3>{eventCrew.length ? <div className="event-report-list">{eventCrew.map((assignment) => { const person = data.profiles.find((item) => item.id === assignment.userId); return <div key={assignment.id}><span><strong>{person?.fullName ?? "Team member"}</strong><small>{assignment.roleName}</small></span><StatusPill tone={assignment.response === "Accepted" ? "success" : assignment.response === "Declined" ? "danger" : "warning"}>{assignment.response === "Accepted" ? "Attending" : assignment.response === "Declined" ? "Not attending" : "Awaiting"}</StatusPill></div>; })}</div> : <p>No crew assigned.</p>}</section><section className="event-report-section"><h3>Checklist · {eventChecklistItems.filter((item) => item.status === "Complete").length} of {eventChecklistItems.length} complete</h3>{eventChecklistItems.length ? <div className="event-report-list">{eventChecklistItems.map((item) => <div key={item.id}><span><strong>{item.label}</strong><small>{data.profiles.find((person) => person.id === item.userId)?.fullName ?? "Team member"}{item.required ? " · Required" : " · Optional"}</small></span><StatusPill tone={item.status === "Complete" ? "success" : item.status === "Needs attention" ? "danger" : "warning"}>{item.status}</StatusPill></div>)}</div> : <p>No checklist tasks assigned.</p>}</section><section className="event-report-section"><h3>Incident reports · {eventIncidents.length}</h3>{eventIncidents.length ? <div className="event-report-list">{eventIncidents.map((incident) => <div key={incident.id}><span><strong>{incident.category} · {incident.severity}</strong><small>{data.profiles.find((person) => person.id === incident.reportedBy)?.fullName ?? "Team member"} · {formatStamp(incident.createdAt)} · {incident.description}</small>{incident.resolution && <small>Resolution: {incident.resolution}</small>}</span><StatusPill tone={incident.status === "Resolved" || incident.status === "Closed" ? "success" : "warning"}>{incident.status}</StatusPill></div>)}</div> : <p>No event-linked incidents were reported.</p>}</section><section className="event-report-section"><h3>Chronological program activity · {eventTimeline.length}</h3>{eventTimeline.length ? <ol className="event-report-timeline">{eventTimeline.map((item) => <li key={item.id}><time>{formatStamp(item.occurredAt)}</time><span><strong>{data.profiles.find((person) => person.id === item.actorId)?.fullName ?? "Team member"}</strong><small>{item.summary}</small></span></li>)}</ol> : <p>Activity will appear here while the program is running. This includes roster, checklist, incident, and equipment handoff changes.</p>}</section><p className="event-report-footnote">This report includes activity recorded by the app while the program was running. Equipment actions without an event context stay in the equipment history.</p></div>}
-    {state.type === "show-event" && event && <div className="event-modal-content"><div className="event-modal-date"><CalendarDays size={16} />{displayDate(event.date)} · {displayTime(event.startTime)}–{displayTime(event.endTime)}</div><div className="event-phase-modal"><span><small>CURRENT PROGRAM PHASE</small><strong><Clock3 size={14} />{event.programPhase ?? phaseOptions(data)[0]}</strong></span>{can(user.accessRoles ?? user.role, "manage_events") && <div className="program-phase-picker-field modal-program-phase-picker"><span>Change phase</span><ProgramPhaseButtons data={data} event={event} onSelect={(phase) => void run("set_event_program_phase", { eventId: event.id, programPhase: phase })} /><small>Required incomplete tasks from earlier phases are marked urgent.</small></div>}</div><div className="event-details-grid"><span><small>VENUE</small><strong>{event.venue}</strong></span><span><small>SETUP / ARRIVAL</small><strong>{displayTime(event.setupTime)}</strong></span><span><small>CATEGORY</small><strong>{event.category}</strong></span><span><small>PROGRAM START</small><strong>{event.startedAt ? formatStamp(event.startedAt) : "Not started"}</strong></span><span><small>PROGRAM END</small><strong>{event.endedAt ? formatStamp(event.endedAt) : "Not ended"}</strong></span></div><div className="event-modal-crew"><small>CREW ATTENDANCE · {eventCrew.filter((assignment) => assignment.response === "Accepted").length} attending · {eventCrew.filter((assignment) => assignment.response === "Declined").length} not attending · {eventCrew.filter((assignment) => assignment.response === "Pending").length} awaiting</small>{eventCrew.length ? <div className="event-crew-list">{eventCrew.map((assignment) => { const person = data.profiles.find((item) => item.id === assignment.userId); return <div className="event-crew-line" key={assignment.id}><span>{person?.fullName ?? assignment.roleName}<small>{assignment.roleName}</small></span>{<StatusPill tone={assignment.response === "Accepted" ? "success" : assignment.response === "Declined" ? "danger" : "warning"}>{assignment.response === "Accepted" ? "Attending" : assignment.response === "Declined" ? "Not attending" : "No response"}</StatusPill>}</div>; })}</div> : <div className="subtle-empty">No crew assigned.</div>}</div><p>{event.description}</p>{event.publicInfo && <div className="public-note">{event.publicInfo}</div>}{event.privateNotes && isStaff(user.role) && <div className="private-note"><ShieldCheck size={15} /><span><small>INTERNAL NOTE</small>{event.privateNotes}</span></div>}{event.status === "Published" && eventAssignment && <div className="rsvp-actions"><span>{eventAssignment.response === "Accepted" ? "You’re attending" : eventAssignment.response === "Declined" ? "You can’t attend" : "Can you attend?"}</span><div className="rsvp-buttons"><button className="button button-small button-primary" onClick={() => void run("set_event_response", { assignmentId: eventAssignment.id, response: "Accepted" })}>I can attend</button><button className="button button-small button-quiet" onClick={() => void run("set_event_response", { assignmentId: eventAssignment.id, response: "Declined" })}>I can’t attend</button></div></div>}{hasManagerAccess(user.accessRoles, user.role) && <div className="event-management-actions modal-event-actions">{can(user.accessRoles ?? user.role, "manage_events") && event.status === "Published" && !event.startedAt && <button type="button" className="button button-small button-primary" onClick={() => void run("start_event_program", { eventId: event.id })}>Start program</button>}{can(user.accessRoles ?? user.role, "manage_events") && event.status === "Published" && event.startedAt && !event.endedAt && <button type="button" className="button button-small button-danger" onClick={() => { if (window.confirm(`End the program “${event.title}” and notify its crew?`)) void run("end_event_program", { eventId: event.id }); }}>End program</button>}<button type="button" className="button button-small button-quiet" onClick={() => openModal({ type: "event-report", id: event.id })}>Event report</button></div>}</div>}
+    {state.type === "show-event" && event && <div className="event-modal-content"><div className="event-modal-date"><CalendarDays size={16} />{displayDate(event.date)} · {displayTime(event.startTime)}–{displayTime(event.endTime)}</div><div className="event-phase-modal"><span><small>CURRENT PROGRAM PHASE</small><strong><Clock3 size={14} />{event.programPhase ?? phaseOptions(data)[0]}</strong></span>{can(user.accessRoles ?? user.role, "manage_events") && <div className="program-phase-picker-field modal-program-phase-picker"><span>Change phase</span><ProgramPhaseButtons data={data} event={event} onSelect={(phase) => void run("set_event_program_phase", { eventId: event.id, programPhase: phase })} /><small>Required incomplete tasks from earlier phases are marked urgent.</small></div>}</div><div className="event-details-grid"><span><small>VENUE</small><strong>{event.venue}</strong></span><span><small>SETUP / ARRIVAL</small><strong>{displayTime(event.setupTime)}</strong></span><span><small>CATEGORY</small><strong>{event.category}</strong></span><span><small>PROGRAM START</small><strong>{event.startedAt ? formatStamp(event.startedAt) : "Not started"}</strong></span><span><small>PROGRAM END</small><strong>{event.endedAt ? formatStamp(event.endedAt) : "Not ended"}</strong></span></div><div className="event-modal-crew"><small>CREW ATTENDANCE · {eventCrew.filter((assignment) => assignment.response === "Accepted").length} attending · {eventCrew.filter((assignment) => assignment.response === "Declined").length} not attending · {eventCrew.filter((assignment) => assignment.response === "Pending").length} awaiting</small>{eventCrew.length ? <div className="event-crew-list">{eventCrew.map((assignment) => { const person = data.profiles.find((item) => item.id === assignment.userId); return <div className="event-crew-line" key={assignment.id}>{person ? <CrewProfilePopover person={person} label={person.fullName} eventRole={assignment.roleName} className="event-crew-profile" /> : <span>{assignment.roleName}</span>}{<StatusPill tone={assignment.response === "Accepted" ? "success" : assignment.response === "Declined" ? "danger" : "warning"}>{assignment.response === "Accepted" ? "Attending" : assignment.response === "Declined" ? "Not attending" : "No response"}</StatusPill>}</div>; })}</div> : <div className="subtle-empty">No crew assigned.</div>}</div><p>{event.description}</p>{event.publicInfo && <div className="public-note">{event.publicInfo}</div>}{event.privateNotes && isStaff(user.role) && <div className="private-note"><ShieldCheck size={15} /><span><small>INTERNAL NOTE</small>{event.privateNotes}</span></div>}{event.status === "Published" && eventAssignment && <div className="rsvp-actions"><span>{eventAssignment.response === "Accepted" ? "You’re attending" : eventAssignment.response === "Declined" ? "You can’t attend" : "Can you attend?"}</span><div className="rsvp-buttons"><button className="button button-small button-primary" onClick={() => void run("set_event_response", { assignmentId: eventAssignment.id, response: "Accepted" })}>I can attend</button><button className="button button-small button-quiet" onClick={() => void run("set_event_response", { assignmentId: eventAssignment.id, response: "Declined" })}>I can’t attend</button></div></div>}{hasManagerAccess(user.accessRoles, user.role) && <div className="event-management-actions modal-event-actions">{can(user.accessRoles ?? user.role, "manage_events") && event.status === "Published" && !event.startedAt && <button type="button" className="button button-small button-primary" onClick={() => void run("start_event_program", { eventId: event.id })}>Start program</button>}{can(user.accessRoles ?? user.role, "manage_events") && event.status === "Published" && event.startedAt && !event.endedAt && <button type="button" className="button button-small button-danger" onClick={() => { if (window.confirm(`End the program “${event.title}” and notify its crew?`)) void run("end_event_program", { eventId: event.id }); }}>End program</button>}<button type="button" className="button button-small button-quiet" onClick={() => openModal({ type: "event-report", id: event.id })}>Event report</button></div>}</div>}
   </section></div>;
 }
 

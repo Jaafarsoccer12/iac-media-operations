@@ -184,6 +184,24 @@ test("the administrator can publish an event and crew can respond only to their 
   assert.equal(someoneElses.response.status, 403);
 });
 
+test("event deletion works for managers and is denied to crew", async () => {
+  const created = await action(cookies["demo-admin"], "create_event", {
+    title: "Event Deletion Integration Test", category: "General", date: dateIn(24), startTime: "18:00", endTime: "20:00",
+    setupTime: "16:30", timeZone: "America/New_York", venue: "Test Hall", leadId: "demo-admin",
+    description: "Temporary deletion test event.", livestream: false, recording: false, photography: false,
+    publicInfo: "Test event.", privateNotes: "",
+  });
+  assert.equal(created.response.status, 200, created.json.error);
+
+  const denied = await action(cookies["demo-zayn"], "delete_event", { eventId: created.json.id });
+  assert.equal(denied.response.status, 403);
+
+  const deleted = await action(cookies["demo-admin"], "delete_event", { eventId: created.json.id });
+  assert.equal(deleted.response.status, 200, deleted.json.error);
+  const after = await request("/api/bootstrap", { cookie: cookies["demo-admin"] });
+  assert.ok(!after.json.data.events.some((event) => event.id === created.json.id));
+});
+
 test("checklists are visible to the assigned person and managers only", async () => {
   const item = await action(cookies["demo-admin"], "create_checklist_item", {
     eventId: "event-demo-01", userId: "demo-naqi", label: "Check PTZ camera presets", required: true,
@@ -265,6 +283,22 @@ test("incident reports stay private to their reporter and management", async () 
   assert.ok(admin.json.data.incidents.some((entry) => entry.id === incident.json.id && entry.resolution === "Test resolution."));
 });
 
+test("the notification inbox can mark all of the current user's unread notices as read", async () => {
+  const incident = await action(cookies["demo-naqi"], "report_incident", {
+    category: "Read all integration test", severity: "Low", description: "Temporary notification fixture.", immediateAction: "Test only.",
+  });
+  assert.equal(incident.response.status, 200, incident.json.error);
+
+  const before = await request("/api/bootstrap", { cookie: cookies["demo-admin"] });
+  const target = before.json.data.notifications.find((item) => item.title === "New incident reported" && item.detail.includes("Read all integration test"));
+  assert.ok(target, "the report creates an unread notification for management");
+
+  const marked = await action(cookies["demo-admin"], "mark_all_notifications_read");
+  assert.equal(marked.response.status, 200, marked.json.error);
+  const after = await request("/api/bootstrap", { cookie: cookies["demo-admin"] });
+  assert.ok(after.json.data.notifications.find((item) => item.id === target.id)?.read);
+});
+
 test("logout clears access to protected records", async () => {
   const logout = await request("/api/auth", { method: "POST", cookie: cookies["demo-moqset"], body: { action: "logout" } });
   assert.equal(logout.response.status, 200);
@@ -295,4 +329,61 @@ test("crew chat replies attach to a parent in the same conversation", async () =
   assert.equal(conversation.response.status, 200, conversation.json.error);
   const reply = conversation.json.messages.find((message) => message.id === replyResult.json.message.id);
   assert.equal(reply?.reply?.id, parent.id);
+});
+
+test("direct chat with Zayn loads receipts and reactions", async () => {
+  const membersResult = await request("/api/chat", { cookie: cookies["demo-admin"] });
+  assert.equal(membersResult.response.status, 200, membersResult.json.error);
+  const zayn = membersResult.json.members.find((member) => member.id === "demo-zayn");
+  assert.ok(zayn, "the Zayn test account is available as a direct chat member");
+
+  const sent = await request("/api/chat", {
+    method: "POST",
+    cookie: cookies["demo-admin"],
+    body: { conversationType: "direct", recipientId: zayn.id, body: "Temporary direct receipt and reaction test." },
+  });
+  assert.equal(sent.response.status, 200, sent.json.error);
+
+  const zaynConversation = await request(`/api/chat?conversationType=direct&recipientId=${encodeURIComponent("demo-admin")}`, { cookie: cookies["demo-zayn"] });
+  assert.equal(zaynConversation.response.status, 200, zaynConversation.json.error);
+  assert.ok(zaynConversation.json.messages.some((message) => message.id === sent.json.message.id));
+
+  const reacted = await request("/api/chat", {
+    method: "POST",
+    cookie: cookies["demo-zayn"],
+    body: { action: "reaction", messageId: sent.json.message.id, emoji: "👍" },
+  });
+  assert.equal(reacted.response.status, 200, reacted.json.error);
+
+  const adminConversation = await request(`/api/chat?conversationType=direct&recipientId=${encodeURIComponent(zayn.id)}`, { cookie: cookies["demo-admin"] });
+  assert.equal(adminConversation.response.status, 200, adminConversation.json.error);
+  const message = adminConversation.json.messages.find((item) => item.id === sent.json.message.id);
+  assert.ok(message.receipts.some((receipt) => receipt.userId === zayn.id), "the sender can see Zayn's read receipt");
+  assert.ok(message.reactions.some((reaction) => reaction.emoji === "👍" && reaction.userIds.includes(zayn.id)));
+});
+
+test("chat message authors can edit their own message and other crew cannot", async () => {
+  const sent = await request("/api/chat", {
+    method: "POST",
+    cookie: cookies["demo-naqi"],
+    body: { conversationType: "all", body: "Temporary original text for the edit test." },
+  });
+  assert.equal(sent.response.status, 200, sent.json.error);
+  const messageId = sent.json.message.id;
+
+  const edited = await request("/api/chat", {
+    method: "PATCH",
+    cookie: cookies["demo-naqi"],
+    body: { messageId, body: "Temporary corrected text for the edit test." },
+  });
+  assert.equal(edited.response.status, 200, edited.json.error);
+  assert.equal(edited.json.message.body, "Temporary corrected text for the edit test.");
+  assert.ok(edited.json.message.editedAt);
+
+  const denied = await request("/api/chat", {
+    method: "PATCH",
+    cookie: cookies["demo-zayn"],
+    body: { messageId, body: "Unauthorized text." },
+  });
+  assert.equal(denied.response.status, 403);
 });

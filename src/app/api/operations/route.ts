@@ -65,7 +65,7 @@ const timeAlarmSchema = z.object({
 const timeAlarmIdSchema = z.object({ alarmId: z.string().min(1) });
 const sopAudienceSchema = z.object({ sopId: z.string().min(1), assignedUserIds: z.array(z.string().min(1)).max(100), availableToAll: z.boolean() });
 const sopContentBlockSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.enum(["title", "heading", "subheading", "body"]), text: z.string().trim().min(1).max(4000), fontSize: z.number().int().min(10).max(48).default(16) }),
+  z.object({ kind: z.enum(["title", "heading", "subheading", "body"]), text: z.string().trim().min(1).max(4000), fontSize: z.number().int().min(10).max(48).default(16), runs: z.array(z.object({ text: z.string().max(4000), bold: z.boolean().optional(), italic: z.boolean().optional(), underline: z.boolean().optional() })).max(500).optional() }),
   z.object({ kind: z.literal("image"), path: z.string().max(500).optional(), dataUrl: z.string().startsWith("data:image/").max(3_000_000).optional(), alt: z.string().max(240).default("") }).refine((value) => Boolean(value.path) !== Boolean(value.dataUrl), "Each SOP image needs one uploaded photo."),
 ]);
 const richSopSchema = z.object({ sopId: z.string().uuid().optional(), title: z.string().trim().min(3).max(120), category: z.string().trim().min(1).max(80), purpose: z.string().trim().max(2000).default(""), content: z.array(sopContentBlockSchema).min(1).max(200), assignedUserIds: z.array(z.string().min(1)).max(100).default([]), availableToAll: z.boolean().default(true) });
@@ -923,6 +923,21 @@ async function runDemo(action: string, payload: Record<string, unknown>, user: {
         notification.readAt = now();
         return { ok: true };
       }
+      case "mark_all_notifications_read": {
+        const readAt = now();
+        for (const notification of data.notifications) {
+          if (notification.userId === user.id && !notification.read && !notification.href.startsWith("time-alarm:")) {
+            notification.read = true;
+            notification.readAt = readAt;
+          }
+        }
+        return { ok: true };
+      }
+      case "clear_read_sent_notifications": {
+        if (!hasManagerAccess(user.accessRoles, user.role)) throw new AppError("Only the administrator or director can clear sent notifications.", 403);
+        data.notifications = data.notifications.filter((notification) => !(notification.senderId === user.id && notification.userId !== user.id && notification.read));
+        return { ok: true };
+      }
       default: throw new AppError("That action is not available.", 400);
     }
   });
@@ -1043,7 +1058,11 @@ async function runSupabase(action: string, payload: Record<string, unknown>, use
     }
     case "delete_event": {
       if (!hasManagerAccess(user.accessRoles, user.role)) throw new AppError("Only the administrator or director can delete events.", 403);
-      throw new AppError("Deleting events from connected mode needs the approved database permission update. Local account mode is ready for this.", 503);
+      const { eventId } = record(deleteEventSchema, p);
+      const { data, error } = await supabase.from("events").delete().eq("id", eventId).select("id").maybeSingle();
+      fail(error);
+      if (!data) throw new AppError("Event not found or you do not have permission to delete it.", 404);
+      return { ok: true };
     }
     case "complete_checklist_item": {
       if (!includesCapability(user.accessRoles ?? user.role, "complete_checklists")) throw new AppError("You do not have permission to update checklists.", 403);
@@ -1310,6 +1329,15 @@ async function runSupabase(action: string, payload: Record<string, unknown>, use
     }
     case "mark_notification_read": {
       const { error } = await supabase.from("notifications").update({ read_at: now() }).eq("id", String(p.notificationId)).eq("user_id", user.id); fail(error); return { ok: true };
+    }
+    case "mark_all_notifications_read": {
+      const { error } = await supabase.from("notifications").update({ read_at: now() }).eq("user_id", user.id).is("read_at", null).not("href", "like", "time-alarm:%");
+      fail(error); return { ok: true };
+    }
+    case "clear_read_sent_notifications": {
+      if (!hasManagerAccess(user.accessRoles, user.role)) throw new AppError("Only the administrator or director can clear sent notifications.", 403);
+      const { error } = await supabase.from("notifications").delete().eq("sender_id", user.id).neq("user_id", user.id).not("read_at", "is", null);
+      fail(error); return { ok: true };
     }
     default: throw new AppError("That action is not available.", 400);
   }
