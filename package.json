@@ -3,12 +3,14 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "predev": "node scripts/copy-pdf-worker.mjs",
     "dev": "next dev",
+    "prebuild": "node scripts/copy-pdf-worker.mjs",
     "build": "next build",
     "start": "next start",
-    "cloudflare:build": "opennextjs-cloudflare build",
-    "cloudflare:preview": "opennextjs-cloudflare build && opennextjs-cloudflare preview",
-    "cloudflare:deploy": "opennextjs-cloudflare build && opennextjs-cloudflare deploy -- --keep-vars",
+    "cloudflare:build": "node scripts/copy-pdf-worker.mjs && opennextjs-cloudflare build",
+    "cloudflare:preview": "node scripts/copy-pdf-worker.mjs && opennextjs-cloudflare build && opennextjs-cloudflare preview",
+    "cloudflare:deploy": "node scripts/copy-pdf-worker.mjs && opennextjs-cloudflare build && opennextjs-cloudflare deploy -- --keep-vars",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "node --test"
@@ -23,6 +25,7 @@
     "lucide-react": "1.61.0",
     "mammoth": "1.13.1",
     "next": "16.5.1",
+    "pdfjs-dist": "^6.5.438",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "zod": "4.6.7"

@@ -11,3 +11,4 @@ node_modules/
 coverage/
 *.tsbuildinfo
 work/
+public/pdf.worker.min.mjs

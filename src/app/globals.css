@@ -1945,15 +1945,17 @@ html[data-theme="dark"] .chat-mention-text { color: #c7d3ff; background: rgba(11
   .alarm-countdown-widget.is-over-chat { bottom: 184px; }
 }
 
-/* Group adjacent chat messages while keeping each message independently actionable. */
-.crew-chat-messages { gap: 18px; }
+/* Group adjacent chat messages and keep group actions under the last bubble. */
+.crew-chat-messages { gap: 12px; }
 .chat-message-row { transition: max-width .24s ease; }
-.chat-message-sequence { display: grid; min-width: 0; gap: 5px; }
-.chat-message-bubble { position: relative; width: fit-content; min-width: min(150px, 100%); max-width: 100%; padding: 10px 13px 5px; border: 1px solid var(--line); border-radius: 12px 12px 12px 4px; color: var(--ink); background: var(--surface); overflow-wrap: anywhere; }
+.chat-message-sequence { display: grid; min-width: 0; gap: 3px; }
+.chat-message-bubble { position: relative; width: fit-content; min-width: min(96px, 100%); max-width: 100%; padding: 7px 10px 6px; border: 1px solid var(--line); border-radius: 12px 12px 12px 4px; color: var(--ink); background: var(--surface); overflow-wrap: anywhere; }
 .chat-message-row.is-own .chat-message-bubble { border-color: rgba(75, 106, 204, .25); border-radius: 12px 12px 4px 12px; background: var(--blue-light); }
 .chat-message-bubble > p { padding: 0; border: 0; border-radius: 0; background: transparent; }
 .chat-message-bubble.is-new-arrival { animation: chat-message-arrive .38s cubic-bezier(.2,.8,.25,1) both; }
-.chat-message-footer { justify-content: flex-end; gap: 6px; margin-top: 2px; }
+.chat-message-reactions { gap: 3px; margin: 3px 1px 0; }
+.chat-message-footer { justify-content: flex-end; gap: 4px; margin-top: 1px; }
+.chat-message-footer .chat-message-menu > summary { width: 22px; height: 22px; }
 .chat-message-menu { position: relative; margin-left: 0; }
 .chat-message-menu > summary { color: var(--muted); }
 .chat-message-menu > summary:hover { color: var(--ink); }

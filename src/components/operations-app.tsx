@@ -14,6 +14,7 @@ import { CHAT_REACTION_EMOJIS, toggleChatReaction } from "@/lib/chat-reactions";
 import { groupChatMessages } from "@/lib/chat-message-groups.mjs";
 import { buildSopOutline } from "@/lib/sop-outline.mjs";
 import { sopHtmlToEditableBlocks } from "@/lib/sop-document-import";
+import { extractSopBlocksFromPdf } from "@/lib/sop-pdf-import.mjs";
 import type { AppData, AppRole, Asset, ChatAttachment, ChatMessage, ChatReactionEmoji, ChecklistTemplateTask, EquipmentTemplateItem, MediaEvent, Profile, SessionContext, SopContentBlock } from "@/lib/types";
 import { hasAccessRole, hasManagerAccess } from "@/lib/roles";
 import { fileAsDataUrl, formatFileSize, prepareChatFile } from "@/lib/browser-media";
@@ -1515,7 +1516,8 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
             <div className="chat-message-content">
               <div className="chat-message-meta">{author ? <CrewProfilePopover person={author} showAvatar className="chat-author-profile" /> : <strong>{isOwn ? user.fullName : "Team member"}</strong>}<time dateTime={group.messages[0].createdAt}>{formatStamp(group.messages[0].createdAt)}</time></div>
               <div className="chat-message-sequence">
-                {group.messages.map((message) => {
+                {group.messages.map((message, messageIndex) => {
+                  const isLastInGroup = messageIndex === group.messages.length - 1;
                   const receiptAudience = conversationType === "direct" ? members.filter((member) => member.id === recipientId) : members;
                   const readIds = new Set((message.receipts ?? []).map((receipt) => receipt.userId));
                   const seenMembers = receiptAudience.filter((member) => readIds.has(member.id));
@@ -1525,25 +1527,25 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
                     {message.reply && <div className="chat-reply-quote"><strong>{message.reply.senderId === user.id ? "You" : members.find((member) => member.id === message.reply?.senderId)?.fullName ?? "Team member"}</strong><span>{message.reply.body || "Attachment"}</span></div>}
                     {message.body && (editingMessageId === message.id ? <form className="chat-message-edit-form" onSubmit={(event) => void saveMessageEdit(event, message.id)}><textarea aria-label="Edit message" maxLength={2000} value={editDraft} onChange={(event) => setEditDraft(event.currentTarget.value)} autoFocus /><div><button type="button" className="button button-small button-quiet" onClick={() => { setEditingMessageId(null); setEditDraft(""); }}>Cancel</button><button type="submit" className="button button-small button-primary" disabled={!editDraft.trim()}>Save edit</button></div></form> : <ChatMessageText body={message.body} members={members} />)}
                     {message.attachments?.length ? <div className="chat-attachment-list">{message.attachments.map((attachment, index) => <ChatAttachmentPreview attachment={attachment} onOpenImage={openImagePreview} key={`${message.id}-file-${index}`} />)}</div> : null}
-                    <div className="chat-message-reactions" aria-label="Message reactions">
+                    {((message.reactions?.length ?? 0) > 0 || isLastInGroup) && <div className="chat-message-reactions" aria-label="Message reactions">
                       {(message.reactions ?? []).map((reaction) => {
                         const reacted = reaction.userIds.includes(user.id);
                         return <button key={reaction.emoji} type="button" className={`chat-reaction-pill ${reacted ? "is-selected" : ""}`} aria-pressed={reacted} aria-label={`${reaction.emoji}, ${reaction.userIds.length} reaction${reaction.userIds.length === 1 ? "" : "s"}${reacted ? ", you reacted" : ""}`} title={`${reaction.userIds.length} reaction${reaction.userIds.length === 1 ? "" : "s"}`} disabled={reactingMessageId === message.id} onClick={() => void reactToMessage(message, reaction.emoji)}><span>{reaction.emoji}</span><span>{reaction.userIds.length}</span></button>;
                       })}
-                      <details className="chat-reaction-picker">
+                      {isLastInGroup && <details className="chat-reaction-picker">
                         <summary className="chat-reaction-add" aria-label="Add reaction" title="Add reaction"><Plus size={13} /></summary>
                         <div role="group" aria-label="Choose a reaction">
                           {CHAT_REACTION_EMOJIS.map((emoji) => <button key={emoji} type="button" aria-label={`React with ${emoji}`} disabled={reactingMessageId === message.id} onClick={(event) => { const menu = event.currentTarget.closest("details"); if (menu) menu.open = false; void reactToMessage(message, emoji); }}>{emoji}</button>)}
                         </div>
-                      </details>
-                    </div>
-                    <div className="chat-message-footer">
+                      </details>}
+                    </div>}
+                    {(message.editedAt || isLastInGroup) && <div className="chat-message-footer">
                       {message.editedAt && <small className="chat-edited-label">Edited</small>}
-                      <ChatMessageDetails message={message} members={members} user={user} isOwn={isOwn} seenMembers={seenMembers} unseenMembers={unseenMembers} canDeleteMessage={canDeleteMessage} deleting={deletingMessageId === message.id}
+                      {isLastInGroup && <ChatMessageDetails message={message} members={members} user={user} isOwn={isOwn} seenMembers={seenMembers} unseenMembers={unseenMembers} canDeleteMessage={canDeleteMessage} deleting={deletingMessageId === message.id}
                         onReply={() => setReplyTo(message)}
                         onEdit={() => { setEditingMessageId(message.id); setEditDraft(message.body); }}
-                        onDelete={() => { if (window.confirm("Delete this message for everyone?")) void deleteMessage(message); }} />
-                    </div>
+                        onDelete={() => { if (window.confirm("Delete this message for everyone?")) void deleteMessage(message); }} />}
+                    </div>}
                   </section>;
                 })}
               </div>
@@ -1939,15 +1941,25 @@ function RichSopEditor({ mode, sopId, initialBlocks }: { mode: SessionContext["m
     } catch (cause) { setError(cause instanceof Error ? cause.message : "This image could not be added."); }
     finally { setUploading(false); }
   };
-  const importWordDocument = async (event: ChangeEvent<HTMLInputElement>) => {
+  const importSopDocument = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.currentTarget.files?.[0]; event.currentTarget.value = "";
     if (!file) return;
     setError(""); setImportNote("");
-    if (!file.name.toLowerCase().endsWith(".docx")) { setError("Choose a Word .docx file. Older .doc and PDF files are not supported for editable import."); return; }
-    if (file.size < 1 || file.size > 20 * 1024 * 1024) { setError("Choose a .docx file under 20 MB."); return; }
-    if (blocks.length && !window.confirm("Importing a Word file will replace the current SOP content in this editor. Continue?")) return;
+    const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+    const isDocx = file.name.toLowerCase().endsWith(".docx") || file.type === "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    if (!isPdf && !isDocx) { setError("Choose a Word .docx file or a searchable .pdf. Older .doc files and scanned PDFs without text are not supported for editable import."); return; }
+    if (file.size < 1 || file.size > 20 * 1024 * 1024) { setError("Choose a document under 20 MB."); return; }
+    if (blocks.length && !window.confirm("Importing a document will replace the current SOP content in this editor. Continue?")) return;
     setImportingDocument(true);
     try {
+      if (isPdf) {
+        const importedBlocks = await extractSopBlocksFromPdf(file, new URL("/pdf.worker.min.mjs", window.location.origin).href);
+        if (!importedBlocks.some((block) => block.kind !== "image" && block.text.trim())) throw new Error("No readable text was found in that PDF. Scanned pages need OCR before they can be imported.");
+        setBlocks(importedBlocks);
+        if (editorRef.current) editorRef.current.innerHTML = sopBlocksToEditorHtml(importedBlocks, sopId ?? "draft");
+        setImportNote(`Imported “${file.name}” as editable SOP text. Selectable PDF text was extracted on this device; page layout and embedded PDF images are not retained.`);
+        return;
+      }
       const mammothModule = await import("mammoth");
       const mammoth = mammothModule.default ?? mammothModule;
       const result = await mammoth.convertToHtml({ arrayBuffer: await file.arrayBuffer() }, { styleMap: [
@@ -1980,7 +1992,7 @@ function RichSopEditor({ mode, sopId, initialBlocks }: { mode: SessionContext["m
       if (editorRef.current) editorRef.current.innerHTML = sopBlocksToEditorHtml(savedBlocks, sopId ?? "draft");
       const warningCount = result.messages.filter((message) => message.type === "warning").length;
       setImportNote(`Imported “${file.name}” as editable SOP text${importedImages ? ` with ${importedImages} image${importedImages === 1 ? "" : "s"}` : ""}.${skippedImages ? ` ${skippedImages} unsupported or oversized image${skippedImages === 1 ? " was" : "s were"} skipped.` : ""} ${warningCount ? `${warningCount} document detail${warningCount === 1 ? " was" : "s were"} simplified during import. ` : ""}Headings and bold/italic formatting are preserved; page layout may reflow in the SOP viewer.`);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : "This Word document could not be imported."); }
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "This document could not be imported."); }
     finally { setImportingDocument(false); }
   };
   const insertEditorImage = (block: Extract<SopContentBlock, { kind: "image" }>) => {
@@ -2005,9 +2017,9 @@ function RichSopEditor({ mode, sopId, initialBlocks }: { mode: SessionContext["m
     document.execCommand("insertText", false, event.clipboardData.getData("text/plain"));
     syncEditor();
   };
-  return <section className="rich-sop-editor"><div className="rich-sop-toolbar" aria-label="Format procedure text"><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("h1")}>Title</button><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("h2")}>Heading</button><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("h3")}>Subheading</button><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("p")}>Body text</button><button type="button" title="Bold" aria-label="Bold" onMouseDown={(event) => event.preventDefault()} onClick={() => { editorRef.current?.focus(); document.execCommand("bold"); syncEditor(); }}><strong>B</strong></button><button type="button" title="Italic" aria-label="Italic" onMouseDown={(event) => event.preventDefault()} onClick={() => { editorRef.current?.focus(); document.execCommand("italic"); syncEditor(); }}><em>I</em></button><label className="rich-sop-font-size"><span>Font size</span><select aria-label="Font size" defaultValue="16" onMouseDown={rememberSelection} onChange={applyFontSize}>{[10,12,14,16,18,20,24,28,32,40,48].map((size) => <option value={size} key={size}>{size} px</option>)}</select></label><label className="rich-sop-image-button" onMouseDown={rememberSelection}><ImagePlus size={15} />{uploading ? "Uploading…" : "Insert image"}<input type="file" accept="image/jpeg,image/png,image/webp,image/gif" onClick={rememberSelection} onChange={uploadImage} disabled={uploading || importingDocument} /></label><label className="rich-sop-image-button rich-sop-document-button"><FileText size={15} />{importingDocument ? "Importing…" : "Import Word .docx"}<input type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" onChange={importWordDocument} disabled={uploading || importingDocument} /></label></div>
+  return <section className="rich-sop-editor"><div className="rich-sop-toolbar" aria-label="Format procedure text"><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("h1")}>Title</button><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("h2")}>Heading</button><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("h3")}>Subheading</button><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyBlockFormat("p")}>Body text</button><button type="button" title="Bold" aria-label="Bold" onMouseDown={(event) => event.preventDefault()} onClick={() => { editorRef.current?.focus(); document.execCommand("bold"); syncEditor(); }}><strong>B</strong></button><button type="button" title="Italic" aria-label="Italic" onMouseDown={(event) => event.preventDefault()} onClick={() => { editorRef.current?.focus(); document.execCommand("italic"); syncEditor(); }}><em>I</em></button><label className="rich-sop-font-size"><span>Font size</span><select aria-label="Font size" defaultValue="16" onMouseDown={rememberSelection} onChange={applyFontSize}>{[10,12,14,16,18,20,24,28,32,40,48].map((size) => <option value={size} key={size}>{size} px</option>)}</select></label><label className="rich-sop-image-button" onMouseDown={rememberSelection}><ImagePlus size={15} />{uploading ? "Uploading…" : "Insert image"}<input type="file" accept="image/jpeg,image/png,image/webp,image/gif" onClick={rememberSelection} onChange={uploadImage} disabled={uploading || importingDocument} /></label><label className="rich-sop-image-button rich-sop-document-button"><FileText size={15} />{importingDocument ? "Importing…" : "Import Word or PDF"}<input type="file" accept=".docx,.pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/pdf" onChange={importSopDocument} disabled={uploading || importingDocument} /></label></div>
     <div ref={editorRef} className="rich-sop-canvas" contentEditable suppressContentEditableWarning role="textbox" aria-label="Full SOP procedure editor" aria-multiline="true" dangerouslySetInnerHTML={{ __html: initialHtml }} onInput={() => { setError(""); syncEditor(); }} onMouseUp={rememberSelection} onKeyUp={rememberSelection} onPaste={onEditorPaste} />
-    <p className="rich-sop-editor-help">Write the entire procedure in one editor, or import a Word .docx file as editable text. Heading levels create a numbered outline in the SOP reader. Bold, italic, font sizes, and pictures are supported; page layout may reflow.</p>
+    <p className="rich-sop-editor-help">Write the entire procedure in one editor, or import a Word .docx or searchable PDF as editable text. Heading levels create a numbered outline in the SOP reader. PDF page layout and embedded images may be simplified.</p>
     <input type="hidden" name="richContent" value={JSON.stringify(blocks)} />
     {error && <small role="alert" className="rich-sop-error">{error}</small>}
     {importNote && <small className="rich-sop-import-note">{importNote}</small>}
