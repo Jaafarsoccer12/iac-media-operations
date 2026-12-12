@@ -5,5 +5,5 @@ import nextTs from "eslint-config-next/typescript";
 export default defineConfig([
   ...nextVitals,
   ...nextTs,
-  globalIgnores([".next/**", ".open-next/**", ".cloudflare-build/**", "out/**", "build/**", "next-env.d.ts", "node_modules/**"]),
+  globalIgnores([".next/**", ".open-next/**", ".cloudflare-build/**", ".wrangler/**", "public/pdf.worker.min.mjs", "out/**", "build/**", "next-env.d.ts", "node_modules/**"]),
 ]);
