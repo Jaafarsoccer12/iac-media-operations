@@ -2093,18 +2093,18 @@ html[data-theme="dark"] .sidebar-toggle { color: var(--ink); }
 .event-day-panel.is-expanded .event-day-alarm > small { font-size: 10px; }
 .event-day-expanded-crew { display: grid; gap: 7px; margin-top: 13px; padding-top: 10px; border-top: 1px solid rgba(129,149,185,.2); }
 .event-day-crew-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
-.event-day-crew-row { display: flex; min-width: 0; min-height: 34px; align-items: center; gap: 8px; padding: 3px 8px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; }
+.event-day-crew-row { display: flex; min-width: 0; min-height: 42px; align-items: center; gap: 9px; padding: 5px 9px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; }
 .event-day-crew-row:last-child { border-bottom: 0; }
 .event-day-crew-person { display: grid; min-width: 0; flex: 1; gap: 2px; }
 .event-day-crew-row strong { overflow: hidden; color: var(--ink); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .event-day-crew-row small { overflow: hidden; color: var(--muted); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
-.event-day-crew-avatar { width: 27px; min-width: 27px; max-width: 27px; height: 27px; min-height: 27px; flex: 0 0 27px; aspect-ratio: 1; overflow: hidden; border-radius: 50%; }
+.event-day-crew-avatar { width: 32px; min-width: 32px; max-width: 32px; height: 32px; min-height: 32px; flex: 0 0 32px; aspect-ratio: 1; overflow: hidden; border-radius: 50%; }
 .event-day-crew-row .status-pill { width: fit-content; min-width: 0; min-height: 17px; flex: 0 0 auto; padding: 2px 7px; font-size: 7px; }
 .event-day-runtime { display: inline-flex; align-items: center; margin-left: 8px; color: #ef4444; font-size: 13px; font-weight: 800; letter-spacing: .04em; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .event-day-person-checklists { display: grid; gap: 8px; margin-top: 12px; }
 .event-day-person-checklist { min-width: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
 .event-day-person-heading { display: flex; min-width: 0; min-height: 35px; align-items: center; gap: 8px; padding: 4px 8px; border-bottom: 1px solid var(--line); background: var(--canvas); }
-.event-day-person-avatar { width: 27px; min-width: 27px; max-width: 27px; height: 27px; min-height: 27px; flex: 0 0 27px; }
+.event-day-person-avatar { width: 32px; min-width: 32px; max-width: 32px; height: 32px; min-height: 32px; flex: 0 0 32px; }
 .event-day-person-identity { display: grid; min-width: 0; flex: 1; gap: 1px; }
 .event-day-person-heading strong { overflow: hidden; color: var(--ink); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .event-day-person-heading small { overflow: hidden; color: var(--muted); font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }

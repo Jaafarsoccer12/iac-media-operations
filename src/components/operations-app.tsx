@@ -1712,14 +1712,19 @@ function EventDayPanel({ data, user, currentTime, setPage, openModal, run }: { d
     else groups.push({ userId: item.userId, tasks: [item] });
     return groups;
   }, []);
-  const personChecklistCards = checklistGroups.map((group) => {
+  const leftChecklistGroup = checklistGroups.length > 1
+    ? checklistGroups.reduce((largest, group) => group.tasks.length > largest.tasks.length ? group : largest)
+    : null;
+  const renderPersonChecklistCard = (group: typeof checklistGroups[number]) => {
     const member = data.profiles.find((person) => person.id === group.userId);
     const assignedRole = eventCrew.find((assignment) => assignment.userId === group.userId)?.roleName;
     return <section className="event-day-person-checklist" key={group.userId}>
       <div className="event-day-person-heading"><ProfileAvatar name={member?.fullName ?? "Crew member"} src={member?.avatarUrl} className="avatar event-day-person-avatar" /><span className="event-day-person-identity"><strong>{member?.fullName ?? "Crew member"}</strong><small>{assignedRole || member?.jobTitle || member?.role || "Assigned crew"}</small></span><small className="event-day-person-task-count">{group.tasks.length} open</small></div>
       <div className="event-day-person-tasks">{group.tasks.map((item) => renderTaskRow(item, false, true))}</div>
     </section>;
-  });
+  };
+  const leftChecklistCard = leftChecklistGroup ? renderPersonChecklistCard(leftChecklistGroup) : null;
+  const personChecklistCards = checklistGroups.filter((group) => group.userId !== leftChecklistGroup?.userId).map(renderPersonChecklistCard);
   const panel = <section className={`event-day-panel ${event?.startedAt && !event.endedAt ? "is-live" : ""} ${isFullscreen ? "is-expanded" : ""}`} aria-label={isFullscreen ? "Full-screen event day dashboard" : "Event day quick view"} role={isFullscreen ? "dialog" : undefined} aria-modal={isFullscreen || undefined} aria-labelledby="event-day-title">
     {isFullscreen && <div className="event-day-expanded-head"><div><span className="eyebrow">LIVE PROGRAM CONTROL</span><span className="event-day-expanded-status">{event?.startedAt && !event.endedAt ? "Program in progress" : "Event day dashboard"}</span></div><button ref={closeButtonRef} type="button" className="button button-quiet event-day-exit" onClick={() => setExpanded(false)} aria-label="Close full-screen event day dashboard" title="Exit full-screen view"><Minimize2 size={17} />Close</button></div>}
     <div className="event-day-main">
@@ -1732,7 +1737,7 @@ function EventDayPanel({ data, user, currentTime, setPage, openModal, run }: { d
         <button type="button" className="button button-small button-quiet" onClick={() => setPage("equipment")}><HardDrive size={14} />Equipment</button>
       </div></> : <><h2 id="event-day-title">No upcoming program</h2><p>When a program is scheduled, its phase and quick actions will appear here.</p></>}
       {event && manager && canManageEvent && <div className="event-day-phase-controls"><span>Current phase</span><ProgramPhaseButtons data={data} event={event} onSelect={(programPhase) => void run("set_event_program_phase", { eventId: event.id, programPhase })} /></div>}
-      {isFullscreen && event && <div className="event-day-expanded-crew"><div className="event-day-side-title"><span><Users size={15} />Assigned crew</span><strong>{eventCrew.length}</strong></div>{eventCrew.length ? <div className="event-day-crew-list">{eventCrew.map((assignment) => { const member = data.profiles.find((person) => person.id === assignment.userId); return <div className="event-day-crew-row" key={assignment.id}><ProfileAvatar name={member?.fullName ?? "Crew member"} src={member?.avatarUrl} className="avatar event-day-crew-avatar" /><span className="event-day-crew-person"><strong>{member?.fullName ?? "Crew member"}</strong><small>{assignment.roleName}</small></span><StatusPill tone={assignment.response === "Accepted" ? "success" : assignment.response === "Declined" ? "danger" : "warning"}>{assignment.response === "Accepted" ? "Attending" : assignment.response === "Declined" ? "Can't attend" : "Awaiting reply"}</StatusPill></div>; })}</div> : <div className="event-day-empty">No crew has been assigned yet.</div>}</div>}
+      {isFullscreen && event && <><div className="event-day-expanded-crew"><div className="event-day-side-title"><span><Users size={15} />Assigned crew</span><strong>{eventCrew.length}</strong></div>{eventCrew.length ? <div className="event-day-crew-list">{eventCrew.map((assignment) => { const member = data.profiles.find((person) => person.id === assignment.userId); return <div className="event-day-crew-row" key={assignment.id}><ProfileAvatar name={member?.fullName ?? "Crew member"} src={member?.avatarUrl} className="avatar event-day-crew-avatar" /><span className="event-day-crew-person"><strong>{member?.fullName ?? "Crew member"}</strong><small>{assignment.roleName}</small></span><StatusPill tone={assignment.response === "Accepted" ? "success" : assignment.response === "Declined" ? "danger" : "warning"}>{assignment.response === "Accepted" ? "Attending" : assignment.response === "Declined" ? "Can't attend" : "Awaiting reply"}</StatusPill></div>; })}</div> : <div className="event-day-empty">No crew has been assigned yet.</div>}</div>{leftChecklistCard}</>}
     </div>
     <aside className="event-day-side">
       <div className="event-day-checks"><div className="event-day-side-title"><span><ClipboardCheck size={14} />Checklist</span><strong className={urgent.length ? "danger-text" : ""}>{urgent.length ? `${urgent.length} urgent` : `${incomplete.length} open`}</strong></div>
