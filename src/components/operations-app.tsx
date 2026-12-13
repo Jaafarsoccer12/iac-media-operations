@@ -1154,6 +1154,9 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
   const [deletingMessageId, setDeletingMessageId] = useState<string | null>(null);
   const locallyDeletedMessageIds = useRef(new Set<string>());
   const [reactingMessageId, setReactingMessageId] = useState<string | null>(null);
+  const [activeMessageActionsId, setActiveMessageActionsId] = useState<string | null>(null);
+  const messageActionPressTimer = useRef<number | null>(null);
+  const longMessagePressTriggered = useRef(false);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [pushAvailable, setPushAvailable] = useState(false);
   const [pushEnabled, setPushEnabled] = useState(false);
@@ -1338,7 +1341,27 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
     const container = messagesRef.current;
     if (!container) return;
     isAtBottom.current = container.scrollHeight - container.clientHeight - container.scrollTop < 72;
+    setActiveMessageActionsId(null);
   };
+
+  const clearMessageActionPress = () => {
+    if (messageActionPressTimer.current !== null) window.clearTimeout(messageActionPressTimer.current);
+    messageActionPressTimer.current = null;
+  };
+
+  const startMessageActionPress = (event: ReactPointerEvent<HTMLElement>, messageId: string) => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    const target = event.target;
+    if (target instanceof Element && target.closest("button, a, input, textarea, .chat-message-context-actions")) return;
+    clearMessageActionPress();
+    longMessagePressTriggered.current = false;
+    messageActionPressTimer.current = window.setTimeout(() => {
+      longMessagePressTriggered.current = true;
+      setActiveMessageActionsId(messageId);
+    }, 480);
+  };
+
+  const finishMessageActionPress = () => clearMessageActionPress();
 
   const updateMentionQuery = (value: string, cursor: number) => {
     const before = value.slice(0, cursor);
@@ -1500,7 +1523,7 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
   };
 
   return <>
-    <section className="panel crew-chat-panel">
+    <section className="panel crew-chat-panel" onClickCapture={(event) => { if (longMessagePressTriggered.current) return; if (!(event.target instanceof Element) || !event.target.closest(".chat-message-context-actions")) setActiveMessageActionsId(null); }}>
       <div className="crew-chat-toolbar"><div className="crew-chat-rooms" role="group" aria-label="Chat conversations">
         <button type="button" aria-pressed={conversationType === "all"} className={`crew-chat-room-button ${conversationType === "all" ? "is-active" : ""}`} onClick={() => { setMessages([]); setFreshMessageIds(new Set()); setLoading(true); setConversationType("all"); setRecipientId(""); setReplyTo(null); }}><Users size={16} /><span><strong>All chat</strong><small>Everyone on the crew</small></span>{unreadCounts.all > 0 && <b className="chat-unread-count">{unreadCounts.all > 99 ? "99+" : unreadCounts.all}</b>}</button>
         {members.map((member) => { const unread = unreadCounts.direct[member.id] ?? 0; const active = conversationType === "direct" && recipientId === member.id; return <div className={`crew-chat-room-entry ${active ? "is-active" : ""}`} key={member.id}><CrewProfilePopover person={member} showAvatar className="chat-room-profile" /><button type="button" aria-pressed={active} aria-label={`Open chat with ${member.fullName}`} className="chat-room-open" onClick={() => { setMessages([]); setFreshMessageIds(new Set()); setLoading(true); setRecipientId(member.id); setConversationType("direct"); setReplyTo(null); }}><MessageCircle size={14} /><span>Chat</span>{unread > 0 && <b className="chat-unread-count">{unread > 99 ? "99+" : unread}</b>}</button></div>; })}
@@ -1516,35 +1539,34 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
             <div className="chat-message-content">
               <div className="chat-message-meta">{author ? <CrewProfilePopover person={author} showAvatar className="chat-author-profile" /> : <strong>{isOwn ? user.fullName : "Team member"}</strong>}<time dateTime={group.messages[0].createdAt}>{formatStamp(group.messages[0].createdAt)}</time></div>
               <div className="chat-message-sequence">
-                {group.messages.map((message, messageIndex) => {
-                  const isLastInGroup = messageIndex === group.messages.length - 1;
+                {group.messages.map((message) => {
                   const receiptAudience = conversationType === "direct" ? members.filter((member) => member.id === recipientId) : members;
                   const readIds = new Set((message.receipts ?? []).map((receipt) => receipt.userId));
                   const seenMembers = receiptAudience.filter((member) => readIds.has(member.id));
                   const unseenMembers = receiptAudience.filter((member) => !readIds.has(member.id));
                   const canDeleteMessage = isOwn && (Date.now() - Date.parse(message.createdAt) < 10_000 || seenMembers.length === 0);
-                  return <section key={message.id} data-message-id={message.id} className={`chat-message-bubble ${freshMessageIds.has(message.id) ? "is-new-arrival" : ""}`}>
+                  return <section key={message.id} data-message-id={message.id} tabIndex={0} role="group" aria-label={`Message from ${author?.fullName ?? "team member"}; press Enter or Space for reactions and message options`} title="Press and hold or right-click for reactions and message options" className={`chat-message-bubble ${freshMessageIds.has(message.id) ? "is-new-arrival" : ""}`} onPointerDown={(event) => startMessageActionPress(event, message.id)} onPointerUp={finishMessageActionPress} onPointerCancel={finishMessageActionPress} onPointerLeave={finishMessageActionPress} onContextMenu={(event) => { event.preventDefault(); clearMessageActionPress(); setActiveMessageActionsId(message.id); }} onClickCapture={(event) => { if (longMessagePressTriggered.current) { event.preventDefault(); event.stopPropagation(); longMessagePressTriggered.current = false; } }} onKeyDown={(event) => { if (event.target !== event.currentTarget) return; if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setActiveMessageActionsId(message.id); } else if (event.key === "Escape") setActiveMessageActionsId(null); }}>
                     {message.reply && <div className="chat-reply-quote"><strong>{message.reply.senderId === user.id ? "You" : members.find((member) => member.id === message.reply?.senderId)?.fullName ?? "Team member"}</strong><span>{message.reply.body || "Attachment"}</span></div>}
                     {message.body && (editingMessageId === message.id ? <form className="chat-message-edit-form" onSubmit={(event) => void saveMessageEdit(event, message.id)}><textarea aria-label="Edit message" maxLength={2000} value={editDraft} onChange={(event) => setEditDraft(event.currentTarget.value)} autoFocus /><div><button type="button" className="button button-small button-quiet" onClick={() => { setEditingMessageId(null); setEditDraft(""); }}>Cancel</button><button type="submit" className="button button-small button-primary" disabled={!editDraft.trim()}>Save edit</button></div></form> : <ChatMessageText body={message.body} members={members} />)}
                     {message.attachments?.length ? <div className="chat-attachment-list">{message.attachments.map((attachment, index) => <ChatAttachmentPreview attachment={attachment} onOpenImage={openImagePreview} key={`${message.id}-file-${index}`} />)}</div> : null}
-                    {((message.reactions?.length ?? 0) > 0 || isLastInGroup) && <div className="chat-message-reactions" aria-label="Message reactions">
+                    {(message.reactions?.length ?? 0) > 0 && <div className="chat-message-reactions" aria-label="Message reactions">
                       {(message.reactions ?? []).map((reaction) => {
                         const reacted = reaction.userIds.includes(user.id);
                         return <button key={reaction.emoji} type="button" className={`chat-reaction-pill ${reacted ? "is-selected" : ""}`} aria-pressed={reacted} aria-label={`${reaction.emoji}, ${reaction.userIds.length} reaction${reaction.userIds.length === 1 ? "" : "s"}${reacted ? ", you reacted" : ""}`} title={`${reaction.userIds.length} reaction${reaction.userIds.length === 1 ? "" : "s"}`} disabled={reactingMessageId === message.id} onClick={() => void reactToMessage(message, reaction.emoji)}><span>{reaction.emoji}</span><span>{reaction.userIds.length}</span></button>;
                       })}
-                      {isLastInGroup && <details className="chat-reaction-picker">
-                        <summary className="chat-reaction-add" aria-label="Add reaction" title="Add reaction"><Plus size={13} /></summary>
-                        <div role="group" aria-label="Choose a reaction">
-                          {CHAT_REACTION_EMOJIS.map((emoji) => <button key={emoji} type="button" aria-label={`React with ${emoji}`} disabled={reactingMessageId === message.id} onClick={(event) => { const menu = event.currentTarget.closest("details"); if (menu) menu.open = false; void reactToMessage(message, emoji); }}>{emoji}</button>)}
-                        </div>
-                      </details>}
                     </div>}
-                    {(message.editedAt || isLastInGroup) && <div className="chat-message-footer">
-                      {message.editedAt && <small className="chat-edited-label">Edited</small>}
-                      {isLastInGroup && <ChatMessageDetails message={message} members={members} user={user} isOwn={isOwn} seenMembers={seenMembers} unseenMembers={unseenMembers} canDeleteMessage={canDeleteMessage} deleting={deletingMessageId === message.id}
-                        onReply={() => setReplyTo(message)}
-                        onEdit={() => { setEditingMessageId(message.id); setEditDraft(message.body); }}
-                        onDelete={() => { if (window.confirm("Delete this message for everyone?")) void deleteMessage(message); }} />}
+                    {message.editedAt && <small className="chat-edited-label">Edited</small>}
+                    {activeMessageActionsId === message.id && <div className="chat-message-context-actions" role="group" aria-label="Message reactions and options" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
+                      <details className="chat-reaction-picker">
+                        <summary className="chat-reaction-add" aria-label="Add reaction" title="Add reaction"><Plus size={15} /></summary>
+                        <div role="group" aria-label="Choose a reaction">
+                          {CHAT_REACTION_EMOJIS.map((emoji) => <button key={emoji} type="button" aria-label={`React with ${emoji}`} disabled={reactingMessageId === message.id} onClick={(event) => { const menu = event.currentTarget.closest("details"); if (menu) menu.open = false; setActiveMessageActionsId(null); void reactToMessage(message, emoji); }}>{emoji}</button>)}
+                        </div>
+                      </details>
+                      <ChatMessageDetails message={message} members={members} user={user} isOwn={isOwn} seenMembers={seenMembers} unseenMembers={unseenMembers} canDeleteMessage={canDeleteMessage} deleting={deletingMessageId === message.id}
+                        onReply={() => { setActiveMessageActionsId(null); setReplyTo(message); }}
+                        onEdit={() => { setActiveMessageActionsId(null); setEditingMessageId(message.id); setEditDraft(message.body); }}
+                        onDelete={() => { setActiveMessageActionsId(null); if (window.confirm("Delete this message for everyone?")) void deleteMessage(message); }} />
                     </div>}
                   </section>;
                 })}
