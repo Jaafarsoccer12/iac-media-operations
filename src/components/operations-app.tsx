@@ -130,7 +130,7 @@ function formatProgramElapsed(startedAt: string | undefined, now: number) {
   const hours = Math.floor(totalSeconds / 3_600);
   const minutes = Math.floor((totalSeconds % 3_600) / 60);
   const seconds = totalSeconds % 60;
-  return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}` : `${minutes}:${String(seconds).padStart(2, "0")}`;
+  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 function centerTimeParts(epochMs: number) {
   const parts = Object.fromEntries(new Intl.DateTimeFormat("en-GB", { timeZone: sharedTimeZone, hour: "2-digit", minute: "2-digit", second: "2-digit", fractionalSecondDigits: 3, hourCycle: "h23" }).formatToParts(new Date(epochMs)).map((part) => [part.type, part.value]));
@@ -1642,10 +1642,6 @@ function EventDayPanel({ data, user, currentTime, setPage, openModal, run }: { d
   const [programClockNow, setProgramClockNow] = useState(currentTime);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    const timer = window.setInterval(() => setProgramClockNow(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, []);
-  useEffect(() => {
     if (!expanded) return;
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
@@ -1662,6 +1658,11 @@ function EventDayPanel({ data, user, currentTime, setPage, openModal, run }: { d
   const today = localCalendarDate();
   const event = data.events.find((item) => item.startedAt && !item.endedAt && item.status !== "Cancelled")
     ?? [...data.events].filter((item) => !["Completed", "Cancelled"].includes(item.status) && item.date >= today).sort((a, b) => a.date.localeCompare(b.date))[0];
+  useEffect(() => {
+    if (!event?.startedAt || event.endedAt) return;
+    const timer = window.setInterval(() => setProgramClockNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [event?.startedAt, event?.endedAt]);
   const phases = phaseOptions(data);
   const phase = event?.programPhase ?? phases[0];
   const tasks = event ? data.checklistItems.filter((item) => item.eventId === event.id && (manager || item.userId === user.id)).sort((a, b) => Number(isRequiredPhaseOverdue(b, event, phases)) - Number(isRequiredPhaseOverdue(a, event, phases)) || Number(a.status === "Complete") - Number(b.status === "Complete")) : [];
@@ -1673,19 +1674,34 @@ function EventDayPanel({ data, user, currentTime, setPage, openModal, run }: { d
   const eventIsToday = event?.date === today;
   const isFullscreen = expanded;
   const visibleTasks = isFullscreen ? incomplete : incomplete.slice(0, 4);
-  const taskRows = visibleTasks.map((item) => {
+  const renderTaskRow = (item: AppData["checklistItems"][number], includeOwner: boolean, grouped = false) => {
     const late = isRequiredPhaseOverdue(item, event!, phases);
     const owner = data.profiles.find((person) => person.id === item.userId);
-    return <div className={`event-day-task ${late ? "is-urgent" : ""}`} key={item.id}>
-      <span><strong>{item.label}</strong><small>{late ? "Must be done immediately" : `${item.programPhase ?? phases[0]} · ${manager ? owner?.fullName ?? "Crew" : "Your task"}`}</small></span>
+    return <div className={`event-day-task ${grouped ? "event-day-person-task" : ""} ${late ? "is-urgent" : ""}`} key={item.id}>
+      <span><strong>{item.label}</strong><small>{late ? "Must be done immediately" : `${item.programPhase ?? phases[0]}${includeOwner && manager ? ` · ${owner?.fullName ?? "Crew"}` : ""}`}</small></span>
       {(manager || item.userId === user.id) && <button type="button" className="icon-button" title="Mark complete" aria-label={`Complete ${item.label}`} onClick={() => void run("complete_checklist_item", { itemId: item.id, status: "Complete" })}><Check size={15} /></button>}
     </div>;
+  };
+  const taskRows = visibleTasks.map((item) => renderTaskRow(item, true));
+  const checklistGroups = incomplete.reduce<{ userId: string; tasks: typeof incomplete }[]>((groups, item) => {
+    const group = groups.find((candidate) => candidate.userId === item.userId);
+    if (group) group.tasks.push(item);
+    else groups.push({ userId: item.userId, tasks: [item] });
+    return groups;
+  }, []);
+  const personChecklistCards = checklistGroups.map((group) => {
+    const member = data.profiles.find((person) => person.id === group.userId);
+    const assignedRole = eventCrew.find((assignment) => assignment.userId === group.userId)?.roleName;
+    return <section className="event-day-person-checklist" key={group.userId}>
+      <div className="event-day-person-heading"><ProfileAvatar name={member?.fullName ?? "Crew member"} src={member?.avatarUrl} className="avatar event-day-person-avatar" /><span className="event-day-person-identity"><strong>{member?.fullName ?? "Crew member"}</strong><small>{assignedRole || member?.jobTitle || member?.role || "Assigned crew"}</small></span><small className="event-day-person-task-count">{group.tasks.length} open</small></div>
+      <div className="event-day-person-tasks">{group.tasks.map((item) => renderTaskRow(item, false, true))}</div>
+    </section>;
   });
   const panel = <section className={`event-day-panel ${event?.startedAt && !event.endedAt ? "is-live" : ""} ${isFullscreen ? "is-expanded" : ""}`} aria-label={isFullscreen ? "Full-screen event day dashboard" : "Event day quick view"} role={isFullscreen ? "dialog" : undefined} aria-modal={isFullscreen || undefined} aria-labelledby="event-day-title">
     {isFullscreen && <div className="event-day-expanded-head"><div><span className="eyebrow">LIVE PROGRAM CONTROL</span><span className="event-day-expanded-status">{event?.startedAt && !event.endedAt ? "Program in progress" : "Event day dashboard"}</span></div><button ref={closeButtonRef} type="button" className="button button-quiet event-day-exit" onClick={() => setExpanded(false)} aria-label="Close full-screen event day dashboard" title="Exit full-screen view"><Minimize2 size={17} />Close</button></div>}
     <div className="event-day-main">
-      <div className="event-day-kicker"><span className="event-day-live-dot" />{event?.startedAt && !event.endedAt ? "PROGRAM IN PROGRESS" : eventIsToday ? "TODAY’S PROGRAM" : "NEXT PROGRAM"}<span className="event-day-phase"><Clock3 size={13} />{phase}</span>{event?.startedAt && !event.endedAt && <span className="event-day-runtime" aria-label={`Program running for ${formatProgramElapsed(event.startedAt, programClockNow)}`}><Clock3 size={13} />Running {formatProgramElapsed(event.startedAt, programClockNow)}</span>}{!isFullscreen && <button type="button" className="icon-button event-day-expand" onClick={() => setExpanded(true)} aria-label="Expand event day dashboard to full screen" title="Expand to full screen"><Maximize2 size={16} /></button>}</div>
-      {event ? <><h2 id="event-day-title">{event.title}</h2><p><CalendarDays size={14} />{displayDate(event.date)} · {eventTimeRange(event)} · {event.venue || "Venue to be confirmed"}</p><div className="event-day-actions">
+      <div className="event-day-kicker"><span className="event-day-live-dot" />{event?.startedAt && !event.endedAt ? "PROGRAM IN PROGRESS" : eventIsToday ? "TODAY’S PROGRAM" : "NEXT PROGRAM"}<span className="event-day-phase"><Clock3 size={13} />{phase}</span>{!isFullscreen && <button type="button" className="icon-button event-day-expand" onClick={() => setExpanded(true)} aria-label="Expand event day dashboard to full screen" title="Expand to full screen"><Maximize2 size={16} /></button>}</div>
+      {event ? <><h2 id="event-day-title" className="event-day-event-title">{event.title}</h2><p><CalendarDays size={14} />{displayDate(event.date)} · {eventTimeRange(event)} · {event.venue || "Venue to be confirmed"}{event.startedAt && !event.endedAt && <span className="event-day-runtime" aria-label={`Elapsed program time ${formatProgramElapsed(event.startedAt, programClockNow)}`}>{formatProgramElapsed(event.startedAt, programClockNow)}</span>}</p><div className="event-day-actions">
         <button type="button" className="button button-small button-quiet" onClick={() => openModal({ type: "show-event", id: event.id })}>Event details</button>
         {canManageEvent && event.status === "Published" && !event.startedAt && eventIsToday && <button type="button" className="button button-small button-primary" onClick={() => void run("start_event_program", { eventId: event.id })}>Start program</button>}
         {canManageEvent && event.startedAt && !event.endedAt && <button type="button" className="button button-small button-danger" onClick={() => { if (window.confirm(`End the program “${event.title}” and notify its crew?`)) void run("end_event_program", { eventId: event.id }); }}>End program</button>}
@@ -1693,11 +1709,11 @@ function EventDayPanel({ data, user, currentTime, setPage, openModal, run }: { d
         <button type="button" className="button button-small button-quiet" onClick={() => setPage("equipment")}><HardDrive size={14} />Equipment</button>
       </div></> : <><h2 id="event-day-title">No upcoming program</h2><p>When a program is scheduled, its phase and quick actions will appear here.</p></>}
       {event && manager && canManageEvent && <div className="event-day-phase-controls"><span>Current phase</span><ProgramPhaseButtons data={data} event={event} onSelect={(programPhase) => void run("set_event_program_phase", { eventId: event.id, programPhase })} /></div>}
-      {isFullscreen && event && <div className="event-day-expanded-crew"><div className="event-day-side-title"><span><Users size={15} />Assigned crew</span><strong>{eventCrew.length}</strong></div>{eventCrew.length ? <div className="event-day-crew-list">{eventCrew.map((assignment) => { const member = data.profiles.find((person) => person.id === assignment.userId); return <div className="event-day-crew-row" key={assignment.id}><ProfileAvatar name={member?.fullName ?? "Crew member"} src={member?.avatarUrl} className="avatar event-day-crew-avatar" /><span><strong>{member?.fullName ?? "Crew member"}</strong><small>{assignment.roleName}</small></span><StatusPill tone={assignment.response === "Accepted" ? "success" : assignment.response === "Declined" ? "danger" : "warning"}>{assignment.response === "Accepted" ? "Attending" : assignment.response === "Declined" ? "Can't attend" : "Awaiting reply"}</StatusPill></div>; })}</div> : <div className="event-day-empty">No crew has been assigned yet.</div>}</div>}
+      {isFullscreen && event && <div className="event-day-expanded-crew"><div className="event-day-side-title"><span><Users size={15} />Assigned crew</span><strong>{eventCrew.length}</strong></div>{eventCrew.length ? <div className="event-day-crew-list">{eventCrew.map((assignment) => { const member = data.profiles.find((person) => person.id === assignment.userId); return <div className="event-day-crew-row" key={assignment.id}><ProfileAvatar name={member?.fullName ?? "Crew member"} src={member?.avatarUrl} className="avatar event-day-crew-avatar" /><span className="event-day-crew-person"><strong>{member?.fullName ?? "Crew member"}</strong><small>{assignment.roleName}</small></span><StatusPill tone={assignment.response === "Accepted" ? "success" : assignment.response === "Declined" ? "danger" : "warning"}>{assignment.response === "Accepted" ? "Attending" : assignment.response === "Declined" ? "Can't attend" : "Awaiting reply"}</StatusPill></div>; })}</div> : <div className="event-day-empty">No crew has been assigned yet.</div>}</div>}
     </div>
     <aside className="event-day-side">
       <div className="event-day-checks"><div className="event-day-side-title"><span><ClipboardCheck size={14} />Checklist</span><strong className={urgent.length ? "danger-text" : ""}>{urgent.length ? `${urgent.length} urgent` : `${incomplete.length} open`}</strong></div>
-        {incomplete.length ? <div className="event-day-task-list">{taskRows}{!isFullscreen && incomplete.length > 4 && <span className="event-day-more-tasks">+{incomplete.length - 4} more open tasks · expand to view all</span>}</div> : <div className="event-day-empty">{event ? "No open checklist tasks for you." : "Checklist tasks will show here."}</div>}
+        {incomplete.length ? isFullscreen ? <div className="event-day-person-checklists">{personChecklistCards}</div> : <div className="event-day-task-list">{taskRows}{incomplete.length > 4 && <span className="event-day-more-tasks">+{incomplete.length - 4} more open tasks · expand to view all</span>}</div> : <div className="event-day-empty">{event ? "No open checklist tasks for you." : "Checklist tasks will show here."}</div>}
         {event && <button type="button" className="text-button event-day-link" onClick={() => setPage("checklists")}>Open checklist <ArrowRight size={13} /></button>}
       </div>
       <div className="event-day-alarm"><span><AlarmClock size={14} />Next alarm</span>{nextAlarm ? <><strong>{formatAlarmCountdown(nextAlarm.fireAt, currentTime)}</strong><small>{nextAlarm.description}</small></> : <small>No alarm assigned to you</small>}</div>
