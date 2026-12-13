@@ -1535,7 +1535,8 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
           const isOwn = group.senderId === user.id;
           const author = isOwn ? user : members.find((member) => member.id === group.senderId);
           const groupIsNew = group.messages.some((message) => freshMessageIds.has(message.id));
-          return <article key={group.id} className={`chat-message-row ${isOwn ? "is-own" : ""} ${groupIsNew ? "is-new-arrival" : ""}`}>
+          const reactionGutter = Math.min(190, Math.max(0, ...group.messages.map((message) => message.reactions?.length ?? 0)) * 31 + 12);
+          return <article key={group.id} style={reactionGutter ? { paddingRight: `${reactionGutter}px` } : undefined} className={`chat-message-row ${isOwn ? "is-own" : ""} ${reactionGutter ? "has-reactions" : ""} ${groupIsNew ? "is-new-arrival" : ""}`}>
             <div className="chat-message-content">
               <div className="chat-message-meta">{author ? <CrewProfilePopover person={author} showAvatar className="chat-author-profile" /> : <strong>{isOwn ? user.fullName : "Team member"}</strong>}<time dateTime={group.messages[0].createdAt}>{formatStamp(group.messages[0].createdAt)}</time></div>
               <div className="chat-message-sequence">
