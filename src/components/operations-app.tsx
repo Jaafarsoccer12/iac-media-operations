@@ -1641,6 +1641,7 @@ function EventDayPanel({ data, user, currentTime, setPage, openModal, run }: { d
   const [expanded, setExpanded] = useState(false);
   const [programClockNow, setProgramClockNow] = useState(currentTime);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const eventTitleRef = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     if (!expanded) return;
     const previousOverflow = document.body.style.overflow;
@@ -1673,6 +1674,28 @@ function EventDayPanel({ data, user, currentTime, setPage, openModal, run }: { d
   const canManageEvent = can(user.accessRoles ?? user.role, "manage_events");
   const eventIsToday = event?.date === today;
   const isFullscreen = expanded;
+  useEffect(() => {
+    const heading = eventTitleRef.current;
+    if (!isFullscreen || !heading) return;
+    const fitTitle = () => {
+      heading.style.fontSize = "";
+      const availableWidth = heading.clientWidth;
+      let size = Number.parseFloat(window.getComputedStyle(heading).fontSize);
+      while (availableWidth > 0 && heading.scrollWidth > availableWidth + 1 && size > 14) {
+        size = Math.max(14, size * (availableWidth / heading.scrollWidth) * 0.97);
+        heading.style.fontSize = `${size}px`;
+      }
+    };
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(fitTitle);
+    if (heading.parentElement) observer?.observe(heading.parentElement);
+    window.addEventListener("resize", fitTitle);
+    fitTitle();
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", fitTitle);
+      heading.style.fontSize = "";
+    };
+  }, [event?.title, isFullscreen]);
   const visibleTasks = isFullscreen ? incomplete : incomplete.slice(0, 4);
   const renderTaskRow = (item: AppData["checklistItems"][number], includeOwner: boolean, grouped = false) => {
     const late = isRequiredPhaseOverdue(item, event!, phases);
@@ -1701,7 +1724,7 @@ function EventDayPanel({ data, user, currentTime, setPage, openModal, run }: { d
     {isFullscreen && <div className="event-day-expanded-head"><div><span className="eyebrow">LIVE PROGRAM CONTROL</span><span className="event-day-expanded-status">{event?.startedAt && !event.endedAt ? "Program in progress" : "Event day dashboard"}</span></div><button ref={closeButtonRef} type="button" className="button button-quiet event-day-exit" onClick={() => setExpanded(false)} aria-label="Close full-screen event day dashboard" title="Exit full-screen view"><Minimize2 size={17} />Close</button></div>}
     <div className="event-day-main">
       <div className="event-day-kicker"><span className="event-day-live-dot" />{event?.startedAt && !event.endedAt ? "PROGRAM IN PROGRESS" : eventIsToday ? "TODAY’S PROGRAM" : "NEXT PROGRAM"}<span className="event-day-phase"><Clock3 size={13} />{phase}</span>{!isFullscreen && <button type="button" className="icon-button event-day-expand" onClick={() => setExpanded(true)} aria-label="Expand event day dashboard to full screen" title="Expand to full screen"><Maximize2 size={16} /></button>}</div>
-      {event ? <><h2 id="event-day-title" className="event-day-event-title">{event.title}</h2><p><CalendarDays size={14} />{displayDate(event.date)} · {eventTimeRange(event)} · {event.venue || "Venue to be confirmed"}{event.startedAt && !event.endedAt && <span className="event-day-runtime" aria-label={`Elapsed program time ${formatProgramElapsed(event.startedAt, programClockNow)}`}>{formatProgramElapsed(event.startedAt, programClockNow)}</span>}</p><div className="event-day-actions">
+      {event ? <><h2 ref={eventTitleRef} id="event-day-title" className="event-day-event-title">{event.title}</h2><p><CalendarDays size={14} />{displayDate(event.date)} · {eventTimeRange(event)} · {event.venue || "Venue to be confirmed"}{event.startedAt && !event.endedAt && <span className="event-day-runtime" aria-label={`Elapsed program time ${formatProgramElapsed(event.startedAt, programClockNow)}`}>{formatProgramElapsed(event.startedAt, programClockNow)}</span>}</p><div className="event-day-actions">
         <button type="button" className="button button-small button-quiet" onClick={() => openModal({ type: "show-event", id: event.id })}>Event details</button>
         {canManageEvent && event.status === "Published" && !event.startedAt && eventIsToday && <button type="button" className="button button-small button-primary" onClick={() => void run("start_event_program", { eventId: event.id })}>Start program</button>}
         {canManageEvent && event.startedAt && !event.endedAt && <button type="button" className="button button-small button-danger" onClick={() => { if (window.confirm(`End the program “${event.title}” and notify its crew?`)) void run("end_event_program", { eventId: event.id }); }}>End program</button>}
