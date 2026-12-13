@@ -5,8 +5,9 @@ import NextImage from "next/image";
 import {
   Activity, AlarmClock, AlertTriangle, ArrowDownToLine, ArrowRight, Bell, BookOpen, CalendarDays, Check,
   CheckCircle2, ChevronDown, ClipboardCheck, Clock3, FileText, GripHorizontal, HardDrive, Headphones, ImagePlus, LayoutDashboard,
-  LogOut, Menu, MessageCircle, Moon, MoreVertical, Paperclip, Pencil, Plus, Radio, Reply, Search, Send, Settings2, ShieldCheck, Sparkles, Sun, Trash2, Users, Video, Wrench, X,
+  LogOut, Mail, Menu, MessageCircle, Moon, MoreVertical, Paperclip, Pencil, Phone, Plus, QrCode, Radio, RefreshCw, Reply, ScanLine, Search, Send, Settings2, ShieldCheck, Sparkles, Sun, Trash2, Users, Video, Wifi, WifiOff, Wrench, X,
 } from "lucide-react";
+import * as QRCode from "qrcode";
 import { can, eventReadiness } from "@/lib/policy.mjs";
 import { isArchivedEvent, isNotificationVisible } from "@/lib/operations-visibility.mjs";
 import { CHECKLIST_PROGRAM_PHASES, normalizeChecklistProgramPhase, orderChecklistProgramPhases } from "@/lib/checklist-phases.mjs";
@@ -178,6 +179,7 @@ function CrewProfilePopover({ person, label, className = "", showAvatar = false,
       <button type="button" className="crew-profile-card-close" aria-label="Close profile details" onClick={() => { if (detailsRef.current) detailsRef.current.open = false; }}><X size={15} /></button>
       <div className="crew-profile-card-heading"><ProfileAvatar name={person.fullName} src={person.avatarUrl} className="crew-profile-card-avatar" /><div><strong>{person.fullName}</strong><small>{productionRoles}</small></div></div>
       <dl>{eventRole && <div><dt>Event role</dt><dd>{eventRole}</dd></div>}<div><dt>App access</dt><dd>{accessRoles}</dd></div><div><dt>Phone</dt><dd>{person.phoneNumber ? <a href={`tel:${person.phoneNumber.replace(/[^+\d]/g, "")}`}>{person.phoneNumber}</a> : "Not listed"}</dd></div><div><dt>Email</dt><dd>{person.email ? <a href={`mailto:${person.email}`}>{person.email}</a> : "Not listed"}</dd></div></dl>
+      {(person.phoneNumber || person.email) && <div className="crew-profile-quick-actions">{person.phoneNumber && <a className="button button-small button-quiet" href={`tel:${person.phoneNumber.replace(/[^+\d]/g, "")}`}><Phone size={13} />Call</a>}{person.email && <a className="button button-small button-quiet" href={`mailto:${person.email}`}><Mail size={13} />Email</a>}</div>}
     </div>
   </details>;
 }
@@ -288,6 +290,9 @@ export function OperationsApp() {
   const [currentTime, setCurrentTime] = useState(0);
   const [alarmDisplayNow, setAlarmDisplayNow] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [networkOnline, setNetworkOnline] = useState(true);
+  const [syncStatus, setSyncStatus] = useState<"connecting" | "syncing" | "synced" | "offline" | "error">("connecting");
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const [page, setPage] = useState<PageKey>("dashboard");
   const [mobileNav, setMobileNav] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -325,6 +330,22 @@ export function OperationsApp() {
       window.history.replaceState(null, "", window.location.pathname);
     }
   }, []);
+  useEffect(() => {
+    if (!payload) return;
+    const params = new URLSearchParams(window.location.search);
+    const equipmentId = params.get("equipment");
+    if (!equipmentId) return;
+    const asset = payload.data.assets.find((item) => item.id === equipmentId || item.assetCode.toLowerCase() === equipmentId.toLowerCase());
+    if (asset) {
+      // The URL query is a one-time deep-link command that selects the requested item after bootstrap.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setPage("equipment");
+      setModal({ type: "asset-details", id: asset.id });
+    } else {
+      setNotice({ text: "That equipment label could not be matched to an item visible to your account.", error: true });
+    }
+    window.history.replaceState(null, "", window.location.pathname);
+  }, [payload]);
 
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
@@ -447,6 +468,14 @@ export function OperationsApp() {
   }, [primeNotificationAudio]);
 
   const load = useCallback(async (showLoginFailure = false) => {
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      setNetworkOnline(false); setSyncStatus("offline");
+      if (showLoginFailure) setLoginError("You appear to be offline. Reconnect and try signing in again.");
+      setLoading(false);
+      return false;
+    }
+    setNetworkOnline(true);
+    setSyncStatus("syncing");
     try {
       const authResponse = await fetch("/api/auth", { cache: "no-store" });
       const settings = await readApiJson<{ demoAvailable: boolean; supabaseConfigured: boolean }>(authResponse);
@@ -464,6 +493,7 @@ export function OperationsApp() {
         }
       }
       if (!response.ok) {
+        setSyncStatus("error");
         const hadSession = appSessionEstablished.current;
         if (response.status === 401) {
           consecutiveBootstrapUnauthorized.current += 1;
@@ -505,11 +535,15 @@ export function OperationsApp() {
       try { window.localStorage.setItem(`iac-notifications-seen:${nextUserId}`, JSON.stringify([...(seenNotificationIds.current ?? seen)])); } catch { /* Notifications still work when browser storage is unavailable. */ }
       notificationUserId.current = nextUserId;
       setPayload(nextPayload);
+      setLastSyncedAt(Date.now());
+      setSyncStatus("synced");
       appSessionEstablished.current = true;
       setLoginError("");
       return true;
     } catch (failure) {
       const detail = failure instanceof Error ? failure.message : "Could not connect to the application server.";
+      setSyncStatus(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "error");
+      if (typeof navigator !== "undefined" && !navigator.onLine) setNetworkOnline(false);
       if (showLoginFailure) setLoginError(`Sign-in could not finish loading the app: ${detail}`);
       else setNotice({ text: "Could not connect to the application server.", error: true });
       return false;
@@ -518,6 +552,13 @@ export function OperationsApp() {
   useEffect(() => {
     const timer = window.setTimeout(() => { void load(); }, 0);
     return () => window.clearTimeout(timer);
+  }, [load]);
+  useEffect(() => {
+    const onOnline = () => { setNetworkOnline(true); void load(); };
+    const onOffline = () => { setNetworkOnline(false); setSyncStatus("offline"); };
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => { window.removeEventListener("online", onOnline); window.removeEventListener("offline", onOffline); };
   }, [load]);
   useEffect(() => {
     document.documentElement.dataset.theme = darkMode ? "dark" : "light";
@@ -863,7 +904,7 @@ export function OperationsApp() {
 
   const renderPage = () => {
     switch (page) {
-      case "dashboard": return <Dashboard data={data} user={user} setPage={setPage} currentTime={currentTime} />;
+      case "dashboard": return <Dashboard data={data} user={user} setPage={setPage} currentTime={currentTime} run={doAction} openModal={setModal} />;
       case "time": return <TimePage data={data} user={user} run={doAction} />;
       case "chat": return <CrewChatPage user={user} mode={context.mode} />;
       case "events": return <EventsPage data={data} user={user} searchMatch={searchMatch} openModal={setModal} run={doAction} />;
@@ -895,7 +936,7 @@ export function OperationsApp() {
     {mobileNav && <button className="nav-scrim" aria-label="Close navigation" onClick={() => setMobileNav(false)} />}
     <div className={`main-column ${sidebarOpen ? "" : "sidebar-is-closed"}`}>
       <header className="topbar"><div className="topbar-left"><button type="button" className="icon-button sidebar-toggle" aria-label="Toggle sidebar" aria-controls="app-sidebar" title="Show or hide sidebar" onClick={() => { if (window.matchMedia("(max-width: 680px)").matches) { setSidebarOpen(true); setMobileNav((value) => !value); } else setSidebarOpen((value) => !value); }}><Menu size={20} /></button><span className="breadcrumb">IAC <span>/</span> {pageTitles[page]}</span></div><div className="topbar-right"><label className="global-search"><Search size={16} /><input aria-label="Search visible records" placeholder="Search visible records" value={search} onChange={(event) => setSearch(event.target.value)} /><kbd>{isApplePlatform ? "⌘ K" : "Ctrl K"}</kbd></label><ThemeToggle darkMode={darkMode} onToggle={() => setDarkMode((value) => !value)} /><button className={`icon-button notification-button ${visibleNotificationAlert ? "is-alerting" : ""}`} onClick={() => setPage("notifications")} title="Notifications" aria-label={`Notifications${unreadCount ? `, ${unreadCount} unread` : ""}`}><Bell size={18} />{unreadCount > 0 && <b className="top-notification-count">{unreadCount > 99 ? "99+" : unreadCount}</b>}</button><button type="button" className="top-profile-button" title="My profile" aria-label="Open my profile" onClick={() => setModal({ type: "profile" })}><ProfileAvatar name={user.fullName} src={user.avatarUrl} className="top-avatar" /></button></div></header>
-      <main key={page} className="main-content page-transition"><div className="page-heading"><div><div className="hero-badge page-heading-badge"><Sparkles size={12} /> OPERATIONS HUB — IN SYNC</div><div className="eyebrow">IMAM ALI CENTER · MEDIA TEAM</div><h1>{pageTitles[page]}</h1></div><div className="page-heading-meta"><span className="today-label">{new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}</span>{page === "events" && can(user.accessRoles ?? user.role, "manage_events") && <button className="button button-primary" onClick={() => setModal({ type: "create-event" })}><Plus size={16} />Create event</button>}{page === "checklists" && hasManagerAccess(user.accessRoles, user.role) && <button className="button button-primary" onClick={() => setModal({ type: "create-checklist-item" })}><Plus size={16} />Add checklist item</button>}{page === "equipment" && can(user.accessRoles ?? user.role, "manage_equipment_inventory") && <button className="button button-primary" onClick={() => setModal({ type: "create-asset" })}><Plus size={16} />Add asset</button>}{page === "incidents" && can(user.accessRoles ?? user.role, "report_incidents") && <button className="button button-primary" onClick={() => setModal({ type: "report-incident" })}><AlertTriangle size={15} />Report issue</button>}{page === "sops" && can(user.accessRoles ?? user.role, "manage_sops") && <button className="button button-primary" onClick={() => setModal({ type: "create-sop" })}><Plus size={16} />New SOP</button>}</div></div>
+      <main key={page} className="main-content page-transition"><div className={`sync-indicator sync-${networkOnline ? syncStatus : "offline"}`} role="status" aria-live="polite" title={lastSyncedAt ? `Last successful refresh ${new Date(lastSyncedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. App data refreshes automatically every 15 seconds; offline changes are not queued.` : "App data refreshes automatically every 15 seconds; offline changes are not queued."}>{networkOnline && syncStatus === "synced" ? <Wifi size={13} /> : networkOnline ? <RefreshCw size={13} className={syncStatus === "syncing" || syncStatus === "connecting" ? "sync-spin" : ""} /> : <WifiOff size={13} />}<span>{!networkOnline || syncStatus === "offline" ? "Offline · changes will not sync" : syncStatus === "error" ? "Sync issue · retrying" : syncStatus === "syncing" || syncStatus === "connecting" ? "Syncing…" : `Synced ${lastSyncedAt ? new Date(lastSyncedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : ""}`}</span></div><div className="page-heading"><div><div className="hero-badge page-heading-badge"><Sparkles size={12} /> OPERATIONS HUB — IN SYNC</div><div className="eyebrow">IMAM ALI CENTER · MEDIA TEAM</div><h1>{pageTitles[page]}</h1></div><div className="page-heading-meta"><span className="today-label">{new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}</span>{page === "events" && can(user.accessRoles ?? user.role, "manage_events") && <button className="button button-primary" onClick={() => setModal({ type: "create-event" })}><Plus size={16} />Create event</button>}{page === "checklists" && hasManagerAccess(user.accessRoles, user.role) && <button className="button button-primary" onClick={() => setModal({ type: "create-checklist-item" })}><Plus size={16} />Add checklist item</button>}{page === "equipment" && can(user.accessRoles ?? user.role, "manage_equipment_inventory") && <button className="button button-primary" onClick={() => setModal({ type: "create-asset" })}><Plus size={16} />Add asset</button>}{page === "incidents" && can(user.accessRoles ?? user.role, "report_incidents") && <button className="button button-primary" onClick={() => setModal({ type: "report-incident" })}><AlertTriangle size={15} />Report issue</button>}{page === "sops" && can(user.accessRoles ?? user.role, "manage_sops") && <button className="button button-primary" onClick={() => setModal({ type: "create-sop" })}><Plus size={16} />New SOP</button>}</div></div>
 
         {loading && <div className="refresh-line"><span />Refreshing records…</div>}
         {search.trim() ? <GlobalSearchResults data={data} query={search.trim()} setPage={setPage} clear={() => setSearch("")} /> : renderPage()}
@@ -1585,7 +1626,42 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
   </>;
 }
 
-function Dashboard({ data, user, setPage, currentTime }: { data: AppData; user: Profile; setPage: (page: PageKey) => void; currentTime: number }) {
+function EventDayPanel({ data, user, currentTime, setPage, openModal, run }: { data: AppData; user: Profile; currentTime: number; setPage: (page: PageKey) => void; openModal: (state: ModalState) => void; run: (action: string, payload?: Record<string, unknown>) => Promise<void> }) {
+  const manager = hasManagerAccess(user.accessRoles, user.role);
+  const today = localCalendarDate();
+  const event = data.events.find((item) => item.startedAt && !item.endedAt && item.status !== "Cancelled")
+    ?? [...data.events].filter((item) => !["Completed", "Cancelled"].includes(item.status) && item.date >= today).sort((a, b) => a.date.localeCompare(b.date))[0];
+  const phases = phaseOptions(data);
+  const phase = event?.programPhase ?? phases[0];
+  const tasks = event ? data.checklistItems.filter((item) => item.eventId === event.id && (manager || item.userId === user.id)).sort((a, b) => Number(isRequiredPhaseOverdue(b, event, phases)) - Number(isRequiredPhaseOverdue(a, event, phases)) || Number(a.status === "Complete") - Number(b.status === "Complete")) : [];
+  const incomplete = tasks.filter((item) => item.status !== "Complete");
+  const urgent = incomplete.filter((item) => isRequiredPhaseOverdue(item, event!, phases));
+  const nextAlarm = data.timeAlarms.filter((alarm) => alarm.userId === user.id && !alarm.cancelledAt && !alarm.completedAt).sort((a, b) => a.fireAt.localeCompare(b.fireAt))[0];
+  const canManageEvent = can(user.accessRoles ?? user.role, "manage_events");
+  const eventIsToday = event?.date === today;
+  return <section className={`event-day-panel ${event?.startedAt && !event.endedAt ? "is-live" : ""}`} aria-label="Event day quick view">
+    <div className="event-day-main">
+      <div className="event-day-kicker"><span className="event-day-live-dot" />{event?.startedAt && !event.endedAt ? "PROGRAM IN PROGRESS" : eventIsToday ? "TODAY’S PROGRAM" : "NEXT PROGRAM"}<span className="event-day-phase"><Clock3 size={13} />{phase}</span></div>
+      {event ? <><h2>{event.title}</h2><p><CalendarDays size={14} />{displayDate(event.date)} · {eventTimeRange(event)} · {event.venue || "Venue to be confirmed"}</p><div className="event-day-actions">
+        <button type="button" className="button button-small button-quiet" onClick={() => openModal({ type: "show-event", id: event.id })}>Event details</button>
+        {canManageEvent && event.status === "Published" && !event.startedAt && eventIsToday && <button type="button" className="button button-small button-primary" onClick={() => void run("start_event_program", { eventId: event.id })}>Start program</button>}
+        {canManageEvent && event.startedAt && !event.endedAt && <button type="button" className="button button-small button-danger" onClick={() => { if (window.confirm(`End the program “${event.title}” and notify its crew?`)) void run("end_event_program", { eventId: event.id }); }}>End program</button>}
+        {can(user.accessRoles ?? user.role, "report_incidents") && <button type="button" className="button button-small button-quiet" onClick={() => { setPage("incidents"); openModal({ type: "report-incident", id: event.id }); }}><AlertTriangle size={14} />Report issue</button>}
+        <button type="button" className="button button-small button-quiet" onClick={() => setPage("equipment")}><HardDrive size={14} />Equipment</button>
+      </div></> : <><h2>No upcoming program</h2><p>When a program is scheduled, its phase and quick actions will appear here.</p></>}
+      {event && manager && canManageEvent && <div className="event-day-phase-controls"><span>Current phase</span><ProgramPhaseButtons data={data} event={event} onSelect={(programPhase) => void run("set_event_program_phase", { eventId: event.id, programPhase })} /></div>}
+    </div>
+    <aside className="event-day-side">
+      <div className="event-day-checks"><div className="event-day-side-title"><span><ClipboardCheck size={14} />Checklist</span><strong className={urgent.length ? "danger-text" : ""}>{urgent.length ? `${urgent.length} urgent` : `${incomplete.length} open`}</strong></div>
+        {incomplete.length ? <div className="event-day-task-list">{incomplete.slice(0, 4).map((item) => { const late = isRequiredPhaseOverdue(item, event!, phases); const owner = data.profiles.find((person) => person.id === item.userId); return <div className={`event-day-task ${late ? "is-urgent" : ""}`} key={item.id}><span><strong>{item.label}</strong><small>{late ? "Must be done immediately" : `${item.programPhase ?? phases[0]} · ${manager ? owner?.fullName ?? "Crew" : "Your task"}`}</small></span>{(manager || item.userId === user.id) && <button type="button" className="icon-button" title="Mark complete" aria-label={`Complete ${item.label}`} onClick={() => void run("complete_checklist_item", { itemId: item.id, status: "Complete" })}><Check size={15} /></button>}</div>; })}</div> : <div className="event-day-empty">{event ? "No open checklist tasks for you." : "Checklist tasks will show here."}</div>}
+        {event && <button type="button" className="text-button event-day-link" onClick={() => setPage("checklists")}>Open checklist <ArrowRight size={13} /></button>}
+      </div>
+      <div className="event-day-alarm"><span><AlarmClock size={14} />Next alarm</span>{nextAlarm ? <><strong>{formatAlarmCountdown(nextAlarm.fireAt, currentTime)}</strong><small>{nextAlarm.description}</small></> : <small>No alarm assigned to you</small>}</div>
+    </aside>
+  </section>;
+}
+
+function Dashboard({ data, user, setPage, currentTime, run, openModal }: { data: AppData; user: Profile; setPage: (page: PageKey) => void; currentTime: number; run: (action: string, payload?: Record<string, unknown>) => Promise<void>; openModal: (state: ModalState) => void }) {
   const manager = hasManagerAccess(user.accessRoles, user.role);
   const checklistItems = data.checklistItems.filter((item) => manager || item.userId === user.id);
   const openChecks = checklistItems.filter((item) => item.status !== "Complete");
@@ -1608,6 +1684,7 @@ function Dashboard({ data, user, setPage, currentTime }: { data: AppData; user: 
   const personalIncidentCount = data.incidents.filter((item) => item.reportedBy === user.id).length;
   return <>
     <div className="welcome-line"><div><h2>{manager ? "Good to see you" : `Welcome, ${user.fullName.split(" ")[0]}`}</h2><p>{manager ? "Align the crew and keep every upcoming program in flow — all in one command center." : "Your next steps, surfaced — so the team keeps moving in sync."}</p></div><span className="today-chip"><Clock3 size={14} /> {new Date().toLocaleDateString(undefined, { month: "short", day: "numeric" })}</span></div>
+    <EventDayPanel data={data} user={user} currentTime={currentTime} setPage={setPage} openModal={openModal} run={run} />
     <div className="metric-grid">
       <Metric label="Upcoming events" value={events.length} icon={CalendarDays} trend="Scheduled programs" tone="blue" />
       <Metric label={manager ? "Open checklist items" : "My open checklist items"} value={openChecks.length} icon={CheckCircle2} trend="Assigned directly to each person" tone="green" />
@@ -1758,8 +1835,70 @@ function TeamPage({ data, user, context, openModal, refreshKey }: { data: AppDat
   </>;
 }
 
+function EquipmentQrLabelDialog({ asset, onClose }: { asset: Asset; onClose: () => void }) {
+  const [image, setImage] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    const target = new URL(window.location.origin);
+    target.searchParams.set("equipment", asset.id);
+    void QRCode.toDataURL(target.toString(), { width: 640, margin: 2, errorCorrectionLevel: "M" }).then((value) => { if (active) setImage(value); }).catch(() => { if (active) setError("Could not create this QR label. Try again."); });
+    return () => { active = false; };
+  }, [asset.id]);
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="modal-dialog equipment-qr-dialog" role="dialog" aria-modal="true" aria-labelledby="equipment-qr-title"><div className="modal-head"><div><span className="eyebrow">EQUIPMENT LABEL</span><h2 id="equipment-qr-title">{asset.name}</h2></div><button type="button" className="icon-button" aria-label="Close QR label" onClick={onClose}><X size={18} /></button></div><div className="equipment-qr-content">{image ? <NextImage unoptimized src={image} width={640} height={640} alt={`QR code for ${asset.assetCode} ${asset.name}`} /> : <div className="equipment-qr-loading">{error || "Preparing QR label…"}</div>}<strong>{asset.assetCode}</strong><span>Scan with a phone camera to open this equipment record in IAC Media Operations.</span></div><div className="modal-actions"><button type="button" className="button button-quiet" onClick={onClose}>Close</button><a className={`button button-primary ${!image ? "is-disabled" : ""}`} href={image || undefined} download={`${asset.assetCode}-qr-label.png`} aria-disabled={!image}><ArrowDownToLine size={15} />Download label</a></div></section></div>;
+}
+
+type NativeQrDetector = { detect(source: HTMLVideoElement): Promise<{ rawValue: string }[]> };
+type NativeQrDetectorConstructor = new (options?: { formats?: string[] }) => NativeQrDetector;
+function EquipmentScannerDialog({ assets, onClose, onOpenAsset }: { assets: Asset[]; onClose: () => void; onOpenAsset: (asset: Asset) => void }) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const [cameraActive, setCameraActive] = useState(false);
+  const [manualCode, setManualCode] = useState("");
+  const [error, setError] = useState("");
+  const openScannedValue = useCallback((raw: string) => {
+    let lookup = raw.trim();
+    try { lookup = new URL(lookup, window.location.origin).searchParams.get("equipment") || lookup; } catch { /* The fallback supports a plain asset code or ID. */ }
+    lookup = lookup.replace(/^iac-equipment:/i, "").trim();
+    const asset = assets.find((item) => item.id === lookup || item.assetCode.toLowerCase() === lookup.toLowerCase());
+    if (!asset) { setError("No visible equipment matches that QR code or asset code."); return; }
+    onOpenAsset(asset);
+    onClose();
+  }, [assets, onClose, onOpenAsset]);
+  const startCamera = async () => {
+    const Detector = (window as Window & { BarcodeDetector?: NativeQrDetectorConstructor }).BarcodeDetector;
+    if (!Detector) { setError("QR camera scanning is not available in this browser. Use your phone camera to open the label, or enter the asset code below."); return; }
+    if (!navigator.mediaDevices?.getUserMedia) { setError("This browser cannot access a camera. Enter the asset code below instead."); return; }
+    try { streamRef.current = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false }); setCameraActive(true); setError(""); }
+    catch { setError("Camera access was not allowed. You can still enter the asset code below."); }
+  };
+  useEffect(() => {
+    if (!cameraActive) return;
+    const Detector = (window as Window & { BarcodeDetector?: NativeQrDetectorConstructor }).BarcodeDetector;
+    const video = videoRef.current;
+    if (!Detector || !video || !streamRef.current) return;
+    const detector = new Detector({ formats: ["qr_code"] });
+    let stopped = false;
+    let timer = 0;
+    video.srcObject = streamRef.current;
+    void video.play().catch(() => undefined);
+    const scan = async () => {
+      if (stopped) return;
+      try { const codes = await detector.detect(video); if (codes[0]?.rawValue) { openScannedValue(codes[0].rawValue); return; } }
+      catch { /* Wait for the next frame; the manual asset-code path remains available. */ }
+      timer = window.setTimeout(() => void scan(), 220);
+    };
+    void scan();
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }, [cameraActive, openScannedValue]);
+  useEffect(() => () => { streamRef.current?.getTracks().forEach((track) => track.stop()); }, []);
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="modal-dialog equipment-scanner-dialog" role="dialog" aria-modal="true" aria-labelledby="equipment-scanner-title"><div className="modal-head"><div><span className="eyebrow">EQUIPMENT LOOKUP</span><h2 id="equipment-scanner-title">Scan an equipment label</h2></div><button type="button" className="icon-button" aria-label="Close scanner" onClick={onClose}><X size={18} /></button></div><div className="equipment-scanner-content">{cameraActive && <video ref={videoRef} className="equipment-scanner-video" muted playsInline aria-label="Camera view for scanning an equipment QR code" />}<div className="equipment-scanner-actions"><button type="button" className="button button-primary" onClick={() => void startCamera()} disabled={cameraActive}><ScanLine size={15} />{cameraActive ? "Camera ready · scan QR" : "Start camera"}</button></div><label className="form-field"><span>Or enter asset code</span><div className="equipment-lookup-row"><input value={manualCode} onChange={(event) => setManualCode(event.currentTarget.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); openScannedValue(manualCode); } }} placeholder="For example, IAC-CAM-007" /><button type="button" className="button button-quiet" onClick={() => openScannedValue(manualCode)} disabled={!manualCode.trim()}>Open item</button></div></label>{error && <p className="field-error" role="alert">{error}</p>}<p className="modal-help">Scanning opens the item record. Checkout and return still require the equipment crew to record the handoff.</p></div></section></div>;
+}
+
 function EquipmentPage({ data, user, searchMatch, openModal, run }: { data: AppData; user: Profile; searchMatch: (value: string) => boolean; openModal: (state: ModalState) => void; run: (action: string, payload?: Record<string, unknown>) => Promise<void> }) {
   const [selectedCategory, setSelectedCategory] = useState("All");
+  const [qrAsset, setQrAsset] = useState<Asset | null>(null);
+  const [scannerOpen, setScannerOpen] = useState(false);
   const equipmentCategories = [...new Set([...(data.categories?.equipment ?? []), ...data.assets.map((asset) => asset.category)])]
     .filter((category) => data.assets.some((asset) => asset.category === category));
   const assets = data.assets.filter((asset) => (selectedCategory === "All" || asset.category === selectedCategory) && searchMatch([asset.assetCode, asset.name, asset.category, asset.location, asset.status].join(" ")));
@@ -1779,7 +1918,7 @@ function EquipmentPage({ data, user, searchMatch, openModal, run }: { data: AppD
       {!data.assets.length && <div className="modal-help">Add equipment to the inventory before creating a template.</div>}
     </section>}
     <div className="inventory-summary"><div className="inventory-summary-card"><span className="equipment-dot available" /><span>Available stock units</span><strong>{availableUnits}</strong></div><div className="inventory-summary-card"><span className="equipment-dot checked" /><span>Inventory records</span><strong>{data.assets.length}</strong></div><div className="inventory-summary-card"><span className="equipment-dot checked" /><span>Borrowed units</span><strong>{borrowedUnits}</strong></div><div className="inventory-summary-card"><span className="equipment-dot attention" /><span>Attention</span><strong>{data.assets.filter((item) => ["Under maintenance", "Damaged", "Missing"].includes(item.status)).length}</strong></div></div>
-    <div className="filter-row equipment-category-filter"><div className="category-tabs" aria-label="Filter equipment by category"><button type="button" className={selectedCategory === "All" ? "active" : ""} aria-pressed={selectedCategory === "All"} onClick={() => setSelectedCategory("All")}>All ({data.assets.length})</button>{equipmentCategories.map((category) => <button type="button" className={selectedCategory === category ? "active" : ""} aria-pressed={selectedCategory === category} key={category} onClick={() => setSelectedCategory(category)}>{category} ({data.assets.filter((asset) => asset.category === category).length})</button>)}</div></div>
+    <div className="filter-row equipment-category-filter"><div className="category-tabs" aria-label="Filter equipment by category"><button type="button" className={selectedCategory === "All" ? "active" : ""} aria-pressed={selectedCategory === "All"} onClick={() => setSelectedCategory("All")}>All ({data.assets.length})</button>{equipmentCategories.map((category) => <button type="button" className={selectedCategory === category ? "active" : ""} aria-pressed={selectedCategory === category} key={category} onClick={() => setSelectedCategory(category)}>{category} ({data.assets.filter((asset) => asset.category === category).length})</button>)}</div><button type="button" className="button button-small button-quiet equipment-scan-button" onClick={() => setScannerOpen(true)}><ScanLine size={14} />Scan QR / code</button></div>
     <div className="section-divider-title"><span>Asset register</span><small>{assets.length} records</small>{manage && <CategoryManagerButton kind="equipment" openModal={openModal} />}</div>
     {assets.length ? <ShowMoreList items={assets} className="asset-grid" initialCount={10} renderItem={(asset) => {
       const assetLoans = data.loans.filter((item) => item.assetId === asset.id);
@@ -1791,11 +1930,13 @@ function EquipmentPage({ data, user, searchMatch, openModal, run }: { data: AppD
       const hasActiveAssetLoan = activeAssetLoans.length > 0;
       const displayStatus = asset.status === "Under maintenance" || asset.status === "Damaged" || asset.status === "Missing" || asset.status === "Retired" ? asset.status : availableQuantity === 0 && borrowedQuantity > 0 ? "Borrowed" : borrowedQuantity > 0 ? "Partially borrowed" : asset.status;
       return <section className="asset-card asset-card-clickable" key={asset.id} role="button" tabIndex={0} aria-label={`Open details for ${asset.name}`} onClick={(event) => { if ((event.target as HTMLElement).closest("button,a,input,select,textarea")) return; openModal({ type: "asset-details", id: asset.id }); }} onKeyDown={(event) => { if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return; event.preventDefault(); openModal({ type: "asset-details", id: asset.id }); }}><div className="asset-card-head"><button type="button" className={`asset-category-icon asset-image-trigger ${asset.imagePath ? "has-photo" : ""}`} onClick={() => openModal({ type: "asset-details", id: asset.id })} aria-label={`View ${asset.name} details and photo`} title="View equipment details">{asset.imagePath ? <NextImage src={`/api/equipment/media?assetId=${encodeURIComponent(asset.id)}`} alt={asset.name} width={56} height={56} unoptimized /> : asset.category.toLowerCase().includes("audio") || asset.category.toLowerCase().includes("microphone") ? <Headphones size={19} /> : asset.category.toLowerCase().includes("cable") ? <Wrench size={19} /> : <Video size={19} />}</button><StatusPill tone={displayStatus === "Available" ? "success" : ["Under maintenance", "Damaged", "Missing"].includes(displayStatus) ? "danger" : borrowedQuantity > 0 ? "warning" : "neutral"}>{displayStatus}</StatusPill></div><span className="asset-code">{asset.assetCode} · {asset.category}</span><h3><button type="button" className="asset-detail-link" onClick={() => openModal({ type: "asset-details", id: asset.id })}>{asset.name}<ArrowRight size={13} /></button></h3><div className="asset-spec-row"><span><small>LOCATION</small>{asset.location || "Not recorded"}</span><span><small>CONDITION</small>{asset.condition}</span><span><small>STOCK</small>{totalQuantity} total · {borrowedQuantity} borrowed · {availableQuantity} available</span></div>{asset.model && <p className="asset-notes">{asset.model}{asset.notes ? " · " + asset.notes : ""}</p>}{activeBorrowers.length > 0 && <div className="asset-borrowers"><div className="asset-borrowers-heading"><Users size={14} /><strong>Checked out by</strong></div>{activeBorrowers.map(({ loan: activeLoan, profile }) => <div className="asset-borrower" key={activeLoan.id}><span><strong>{profile?.fullName ?? "Team member"}</strong><small>{activeLoan.quantity ?? 1} unit{(activeLoan.quantity ?? 1) === 1 ? "" : "s"} · {formatStamp(activeLoan.issuedAt)}</small>{activeLoan.checkoutNotes && <small>Handoff details: {activeLoan.checkoutNotes}</small>}</span></div>)}</div>}
-        {(manage || admin || (isAdministrator && assetLoans.length > 0) || manageInventory) && <div className="asset-actions">{manage && availableQuantity > 0 && <button className="button button-small button-primary" onClick={() => openModal({ type: "checkout-equipment", id: asset.id })}><ArrowDownToLine size={14} />Log handoff</button>}{manage && activeAssetLoans.map((activeLoan) => { const borrowerName = data.profiles.find((person) => person.id === activeLoan.borrowerId)?.fullName ?? "team member"; return <button key={activeLoan.id} className="button button-small button-quiet" title={`Record return for ${borrowerName}`} onClick={() => openModal({ type: "return-equipment", id: activeLoan.id })}>Return · {borrowerName}</button>; })}{admin && <button className="button button-small button-quiet" onClick={() => openModal({ type: "edit-asset", id: asset.id })}>Edit asset</button>}{manageInventory && <button className="button button-small button-quiet" onClick={() => openModal({ type: "asset-details", id: asset.id })}><ImagePlus size={14} />Manage photo</button>}{isAdministrator && assetLoans.length > 0 && <button className="button button-small button-quiet danger-text" disabled={hasActiveAssetLoan} title={hasActiveAssetLoan ? "Return all current loans before deleting history" : "Delete all borrowing history for this item"} onClick={() => { if (window.confirm(`Delete all ${assetLoans.length} borrowing history record${assetLoans.length === 1 ? "" : "s"} for ${asset.name}? This cannot be undone.`)) void run("delete_equipment_history", { assetId: asset.id }); }}>Delete all history</button>}</div>}
+        {(manage || admin || (isAdministrator && assetLoans.length > 0) || manageInventory) && <div className="asset-actions">{manage && availableQuantity > 0 && <button className="button button-small button-primary" onClick={() => openModal({ type: "checkout-equipment", id: asset.id })}><ArrowDownToLine size={14} />Log handoff</button>}{manage && activeAssetLoans.map((activeLoan) => { const borrowerName = data.profiles.find((person) => person.id === activeLoan.borrowerId)?.fullName ?? "team member"; return <button key={activeLoan.id} className="button button-small button-quiet" title={`Record return for ${borrowerName}`} onClick={() => openModal({ type: "return-equipment", id: activeLoan.id })}>Return · {borrowerName}</button>; })}{admin && <button className="button button-small button-quiet" onClick={() => openModal({ type: "edit-asset", id: asset.id })}>Edit asset</button>}{manageInventory && <button className="button button-small button-quiet" onClick={() => openModal({ type: "asset-details", id: asset.id })}><ImagePlus size={14} />Manage photo</button>}<button type="button" className="button button-small button-quiet" onClick={() => setQrAsset(asset)}><QrCode size={14} />QR label</button>{isAdministrator && assetLoans.length > 0 && <button className="button button-small button-quiet danger-text" disabled={hasActiveAssetLoan} title={hasActiveAssetLoan ? "Return all current loans before deleting history" : "Delete all borrowing history for this item"} onClick={() => { if (window.confirm(`Delete all ${assetLoans.length} borrowing history record${assetLoans.length === 1 ? "" : "s"} for ${asset.name}? This cannot be undone.`)) void run("delete_equipment_history", { assetId: asset.id }); }}>Delete all history</button>}</div>}
       </section>;
     }} /> : <EmptyState icon={HardDrive} title={selectedCategory === "All" ? "No equipment to show" : `No ${selectedCategory} equipment to show`} detail={manage ? "Add inventory records or adjust your search." : "No equipment loans are linked to your account yet."} />}
     <div className="section-divider-title loan-history-title"><span>Borrowing history</span><small>Person, handoff, and return records</small></div>
     {data.loans.length ? <div className="table-wrap"><table className="data-table"><thead><tr><th>ASSET</th><th>QUANTITY</th><th>BORROWER</th><th>ISSUED BY</th><th>HANDOFF / DUE</th><th>RETURN INSPECTION</th><th>STATE</th>{isAdministrator && <th>ADMIN ACTIONS</th>}</tr></thead><tbody>{[...data.loans].sort((a, b) => b.issuedAt.localeCompare(a.issuedAt)).map((item) => { const asset = data.assets.find((row) => row.id === item.assetId); const borrower = data.profiles.find((row) => row.id === item.borrowerId); const issuer = data.profiles.find((row) => row.id === item.issuedBy); return <tr key={item.id}><td><strong>{asset?.name ?? "Equipment"}</strong><small className="table-subline">{asset?.assetCode}</small></td><td>{item.quantity ?? 1}</td><td>{borrower?.fullName ?? "Team member"}<small className="table-subline">{borrower?.role}</small></td><td>{issuer?.fullName ?? "Checkout crew"}</td><td>{formatStamp(item.issuedAt)}<small className="table-subline">{item.dueDate ? "Due " + displayDate(item.dueDate) : "No due date"}</small><small className="table-subline">{item.checkoutNotes || "No handoff notes"}</small></td><td>{item.returnAt ? formatStamp(item.returnAt) + " · " + item.returnCondition : "Not returned"}<small className="table-subline">{item.returnNotes ?? ""}</small></td><td><StatusPill tone={item.returnAt ? "success" : "warning"}>{item.returnAt ? "Returned" : "Borrowed"}</StatusPill></td>{isAdministrator && <td><button className="button button-small button-quiet danger-text" disabled={!item.returnAt} title={!item.returnAt ? "Record the equipment return before deleting its history" : "Delete this borrowing history record"} aria-label={`Delete history for ${asset?.name ?? "equipment"} borrowed by ${borrower?.fullName ?? "team member"}`} onClick={() => { if (window.confirm(`Delete the borrowing history for ${asset?.name ?? "this equipment"} borrowed by ${borrower?.fullName ?? "this team member"}? This cannot be undone.`)) void run("delete_equipment_history", { assetId: item.assetId, loanId: item.id }); }}>Delete record</button></td>}</tr>; })}</tbody></table></div> : <div className="subtle-empty">No equipment has been handed out yet.</div>}
+    {qrAsset && <EquipmentQrLabelDialog asset={qrAsset} onClose={() => setQrAsset(null)} />}
+    {scannerOpen && <EquipmentScannerDialog assets={data.assets} onClose={() => setScannerOpen(false)} onOpenAsset={(asset) => openModal({ type: "asset-details", id: asset.id })} />}
   </>;
 }
 function ChecklistsPage({ data, user, openModal, run }: { data: AppData; user: Profile; openModal: (state: ModalState) => void; run: (action: string, payload?: Record<string, unknown>) => Promise<void> }) {
@@ -2141,6 +2282,18 @@ function IncidentsPage({ data, user, openModal, run }: { data: AppData; user: Pr
   </>;
 }
 
+function csvCell(value: unknown) {
+  const text = String(value ?? "");
+  const safe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+  return `"${safe.replaceAll('"', '""')}"`;
+}
+function downloadReportFile(filename: string, contents: string, mimeType: string) {
+  const url = URL.createObjectURL(new Blob([contents], { type: mimeType }));
+  const anchor = document.createElement("a");
+  anchor.href = url; anchor.download = filename; anchor.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+}
+
 function ReportsPage({ data, user, run }: { data: AppData; user: Profile; run: (action: string, payload?: Record<string, unknown>) => Promise<void> }) {
   const [range, setRange] = useState("All time");
   const [search, setSearch] = useState("");
@@ -2173,10 +2326,27 @@ function ReportsPage({ data, user, run }: { data: AppData; user: Profile; run: (
   const selectedHistory = teamHistory.find((item) => item.person.id === selectedPersonId) ?? null;
   const download = () => {
     const rows = [["Event", "Date", "Status", "Checklist complete", "Incidents"], ...events.map((event) => { const eventChecks = checklists.filter((item) => item.eventId === event.id); return [event.title, event.date, event.status, `${eventChecks.filter((item) => item.status === "Complete").length}/${eventChecks.length}`, String(incidents.filter((item) => item.eventId === event.id).length)]; })];
-    const csv = rows.map((row) => row.map((cell) => `"${String(cell).replaceAll('"', '""')}"`).join(",")).join("\r\n");
-    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" })); const anchor = document.createElement("a"); anchor.href = url; anchor.download = "iac-media-event-report.csv"; anchor.click(); URL.revokeObjectURL(url);
+    const csv = rows.map((row) => row.map(csvCell).join(",")).join("\r\n");
+    downloadReportFile("iac-media-event-report.csv", csv, "text/csv;charset=utf-8");
+  };
+  const downloadEquipmentInventory = () => {
+    const rows = [["Asset code", "Name", "Category", "Quantity", "Condition", "Status", "Location", "Model", "Serial", "Notes"], ...data.assets.map((asset) => [asset.assetCode, asset.name, asset.category, asset.quantity ?? 1, asset.condition, asset.status, asset.location, asset.model, asset.serial, asset.notes])];
+    downloadReportFile("iac-media-equipment-inventory.csv", rows.map((row) => row.map(csvCell).join(",")).join("\r\n"), "text/csv;charset=utf-8");
+  };
+  const downloadEquipmentHistory = () => {
+    const rows = [["Asset", "Asset code", "Quantity", "Borrower", "Issued by", "Issued at", "Due back", "Checkout condition", "Checkout notes", "Returned at", "Returned by", "Return condition", "Return notes"], ...[...data.loans].sort((a, b) => b.issuedAt.localeCompare(a.issuedAt)).map((loan) => { const asset = data.assets.find((item) => item.id === loan.assetId); const borrower = data.profiles.find((item) => item.id === loan.borrowerId); const issuer = data.profiles.find((item) => item.id === loan.issuedBy); const returner = data.profiles.find((item) => item.id === loan.returnedBy); return [asset?.name ?? "Removed equipment", asset?.assetCode ?? "", loan.quantity ?? 1, borrower?.fullName ?? "Team member", issuer?.fullName ?? "", loan.issuedAt, loan.dueDate ?? "", loan.checkoutCondition, loan.checkoutNotes ?? "", loan.returnAt ?? "", returner?.fullName ?? "", loan.returnCondition ?? "", loan.returnNotes ?? ""]; })];
+    downloadReportFile("iac-media-equipment-history.csv", rows.map((row) => row.map(csvCell).join(",")).join("\r\n"), "text/csv;charset=utf-8");
+  };
+  const downloadIncidentReport = () => {
+    const rows = [["Date", "Event", "Equipment", "Reported by", "Category", "Severity", "Status", "Description", "Immediate action", "Resolution"], ...[...data.incidents].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((incident) => [incident.createdAt, data.events.find((item) => item.id === incident.eventId)?.title ?? "", data.assets.find((item) => item.id === incident.assetId)?.name ?? "", data.profiles.find((item) => item.id === incident.reportedBy)?.fullName ?? "", incident.category, incident.severity, incident.status, incident.description, incident.immediateAction ?? "", incident.resolution ?? ""] )];
+    downloadReportFile("iac-media-incidents.csv", rows.map((row) => row.map(csvCell).join(",")).join("\r\n"), "text/csv;charset=utf-8");
+  };
+  const downloadBackup = () => {
+    const snapshot = { format: "IAC Media Operations data export", version: 1, exportedAt: new Date().toISOString(), note: "Contains the records visible to the current administrator/director account. Keep this file private.", data };
+    downloadReportFile("iac-media-operations-backup.json", JSON.stringify(snapshot, null, 2), "application/json;charset=utf-8");
   };
   return <><PageIntro title="Operations reports" detail="Metrics below are calculated from records visible to your account. Choose a period and export the event summary." /><div className="report-toolbar"><label className="report-search"><Search size={15} /><input placeholder="Filter events" value={search} onChange={(event) => setSearch(event.target.value)} /></label><select aria-label="Report date range" value={range} onChange={(event) => setRange(event.target.value)}><option>All time</option><option>30 days</option><option>90 days</option></select><button className="button button-quiet" onClick={download}><ArrowDownToLine size={15} />Export CSV</button></div>
+    {canManageHistory && <div className="report-export-actions" aria-label="Administrator data exports"><span><ShieldCheck size={14} /> Admin exports</span><button type="button" className="button button-small button-quiet" onClick={downloadEquipmentInventory}>Equipment inventory CSV</button><button type="button" className="button button-small button-quiet" onClick={downloadEquipmentHistory}>Equipment history CSV</button><button type="button" className="button button-small button-quiet" onClick={downloadIncidentReport}>Incidents CSV</button><button type="button" className="button button-small button-quiet" onClick={downloadBackup}><ArrowDownToLine size={14} />Full backup JSON</button></div>}
     <div className="metric-grid report-metrics"><Metric label="Events" value={events.length} icon={CalendarDays} trend={`${range} · visible records`} tone="blue" /><Metric label="Checklist completion" value={`${checklistRate}%`} icon={ClipboardCheck} trend={`${checklists.filter((item) => item.status === "Complete").length} complete`} tone="green" /><Metric label="Required checklist items" value={checklists.length} icon={CheckCircle2} trend="Across visible events" tone="amber" /><Metric label="Open incidents" value={incidents.filter((item) => !["Resolved", "Closed"].includes(item.status)).length} icon={Activity} trend={`${incidents.length} total in view`} tone="rose" /></div>
     {events.length ? <><div className="table-wrap"><table className="data-table report-table"><thead><tr><th>EVENT</th><th>DATE</th><th>STATUS</th><th>CHECKLIST</th><th>INCIDENTS</th></tr></thead><tbody>{visibleEvents.map((event) => { const checks = checklists.filter((item) => item.eventId === event.id); return <tr key={event.id}><td><strong>{event.title}</strong><small className="table-subline">{event.category}</small></td><td>{displayDate(event.date)}</td><td><StatusPill tone={event.status === "Published" ? "success" : "warning"}>{event.status}</StatusPill></td><td>{checks.filter((item) => item.status === "Complete").length} / {checks.length}</td><td>{incidents.filter((item) => item.eventId === event.id).length}</td></tr>; })}</tbody></table></div><div className="report-event-controls">{visibleEvents.length < events.length && <button className="button button-small button-quiet" onClick={() => setShowMoreEvents(true)}>View more events</button>}{previousEvents.length > 0 && <button className="button button-small button-quiet" onClick={() => { setShowPreviousEvents((value) => !value); setShowMoreEvents(false); }}>{showPreviousEvents ? "Hide previous events" : `Show previous events (${previousEvents.length})`}</button>}</div></> : <EmptyState icon={Activity} title="No report records for this filter" detail="Try another date range or remove the event search." />}
     <section className="panel team-history-panel"><div className="panel-heading"><div><span className="eyebrow">ALL TIME · CREW RECOGNITION</span><h3>Team service history</h3></div><span className="today-chip">{teamHistory.length} members</span></div><p className="team-history-note">Review each person’s past and completed event assignments and checklist work. Event attendance is not recorded separately, so service totals use assigned events that have passed or are marked completed.</p>
@@ -2373,7 +2543,7 @@ function Modal({ state, data, user, context, onClose, openModal, onSubmit, run, 
     {(state.type === "create-event" || state.type === "edit-event") && <form onSubmit={onSubmit(state.type === "create-event" ? "create_event" : "update_event")} className="modal-form">{event && <input type="hidden" name="eventId" value={event.id} />}<div className="form-grid"><Field label="Event title" name="title" required placeholder="e.g. Friday Community Program" defaultValue={event?.title} /><Field label="Category" name="category" as="select" required options={data.categories?.events?.length ? data.categories.events : categoryDefaults.events} defaultValue={event?.category ?? "General"} /><Field label="Date" name="date" type="date" required defaultValue={event?.date} /><Field label="Venue" name="venue" required placeholder="Room or hall" defaultValue={event?.venue ?? "To be confirmed"} /><Field label="Start time" name="startTime" type="time" defaultValue={event?.startTime} /><Field label="End time" name="endTime" type="time" defaultValue={event?.endTime} /><Field label="Setup / arrival time" name="setupTime" type="time" defaultValue={event?.setupTime} /><Field label="Event lead" name="leadId" as="select" options={[{ value: "none", label: "Unassigned" }, ...people.map((item) => ({ value: item.id, label: `${item.fullName} · ${item.jobTitle || item.role}` }))]} defaultValue={event ? event.leadId || "none" : user.id} /></div><CrewAssignmentFields profiles={people} selectedIds={event ? data.assignments.filter((item) => item.eventId === event.id).map((item) => item.userId) : people.map((item) => item.id)} /><Field label="Description" name="description" as="textarea" placeholder="Production overview and event purpose" defaultValue={event?.description} /><div className="checkbox-row"><CheckboxField name="livestream" label="Livestream required" checked={event?.livestream ?? false} /><CheckboxField name="recording" label="Recording required" checked={event?.recording ?? false} /><CheckboxField name="photography" label="Photography required" checked={event?.photography ?? false} /></div>{event && <div className="modal-help">Current coverage: {[event.livestream && "Livestream", event.recording && "Recording", event.photography && "Photography"].filter(Boolean).join(" · ") || "Standard"}. Recheck these options if updating the event.</div>}<Field label="Public event information" name="publicInfo" as="textarea" placeholder="Information appropriate for event attendees" defaultValue={event?.publicInfo} /><Field label="Private production notes" name="privateNotes" as="textarea" placeholder="Internal instructions visible to authorized media staff" defaultValue={event?.privateNotes} /><ModalActions onClose={onClose} primary={event ? "Save event changes" : "Save draft event"} /></form>}
     {state.type === "create-asset" && <form onSubmit={onSubmit("create_asset")} className="modal-form"><div className="form-grid"><Field label="Asset ID" name="assetCode" required placeholder="IAC-BAT-001" /><Field label="Equipment name" name="name" required placeholder="Rechargeable batteries" /><Field label="Category" name="category" as="select" required options={data.categories?.equipment?.length ? data.categories.equipment : categoryDefaults.equipment} /><Field label="Quantity" name="quantity" type="number" required min={1} max={10000} defaultValue="1" /><Field label="Storage location" name="location" placeholder="Media Room · Shelf B" /><Field label="Manufacturer / model" name="model" /><Field label="Serial number (if applicable)" name="serial" /><Field label="Initial condition" name="condition" as="select" options={["Good", "Needs service", "Damaged"]} /></div><Field label="Notes" name="notes" as="textarea" placeholder="Record verified details only" /><div className="modal-help">Enter a single inventory record and the number of matching items you have. You can hand out part of the quantity and track how many remain.</div><ModalActions onClose={onClose} primary="Add to inventory" /></form>}{state.type === "edit-asset" && asset && <form onSubmit={onSubmit("update_asset")} className="modal-form"><input type="hidden" name="assetId" value={asset.id} /><div className="form-grid"><Field label="Asset ID" name="assetCode" required defaultValue={asset.assetCode} /><Field label="Equipment name" name="name" required defaultValue={asset.name} /><Field label="Category" name="category" as="select" required options={[...(data.categories?.equipment?.length ? data.categories.equipment : categoryDefaults.equipment), ...(asset.category && !(data.categories?.equipment ?? categoryDefaults.equipment).includes(asset.category) ? [asset.category] : [])]} defaultValue={asset.category} /><Field label="Quantity" name="quantity" type="number" required min={1} max={10000} defaultValue={String(asset.quantity ?? 1)} /><Field label="Storage location" name="location" defaultValue={asset.location} /><Field label="Manufacturer / model" name="model" defaultValue={asset.model} /><Field label="Serial number (if applicable)" name="serial" defaultValue={asset.serial} /><Field label="Condition" name="condition" as="select" required options={["Good", "Needs service", "Damaged"]} defaultValue={asset.condition} /></div><Field label="Notes" name="notes" as="textarea" defaultValue={asset.notes} /><div className="modal-help">Quantity cannot be reduced below the number of units currently borrowed. The administrator, director, or equipment manager can edit inventory.</div><div className="modal-actions asset-edit-actions">{can(user.accessRoles ?? user.role, "manage_equipment_inventory") && <button type="button" className="button button-quiet danger-text" onClick={async () => { if (!window.confirm(`Delete ${asset.name} (${asset.assetCode}) from the inventory? This cannot be undone.`)) return; if (await onDeleteAsset(asset.id)) onClose(); }}>Delete equipment</button>}<button type="button" className="button button-quiet" onClick={onClose}>Cancel</button><button type="submit" className="button button-primary">Save equipment changes<ArrowRight size={15} /></button></div></form>}
     {state.type === "checkout-equipment" && <form onSubmit={onSubmit("issue_equipment")} className="modal-form"><div className="context-callout"><ArrowDownToLine size={17} /><span><strong>{asset?.name ?? "Equipment"}</strong><small>{asset?.assetCode} · {assetAvailableQuantity} of {asset?.quantity ?? 1} available · {asset?.location}</small></span></div><fieldset className="crew-assignment-fieldset checkout-person-picker"><legend>Tap the person borrowing this item</legend><p>The selected name will be recorded on the equipment card and handoff history.</p><div className="checkout-person-grid">{borrowers.map((person) => <label className="checkout-person-option" key={person.id}><input type="radio" name="borrowerId" value={person.id} required /><span><strong>{person.fullName}</strong><small>{person.jobTitle || person.role}</small></span></label>)}</div></fieldset><div className="form-grid"><Field label="Quantity to hand out" name="quantity" type="number" required min={1} max={assetAvailableQuantity} defaultValue="1" /><HandoffDateFields /><span className="condition-note">Condition at handoff: <strong>{asset?.condition ?? "Unknown"}</strong></span></div><Field label="Handoff notes" name="checkoutNotes" as="textarea" placeholder="Accessories or details given with the equipment" /><div className="modal-help">Tap a team member’s name, then record the handoff before giving them the equipment in person.</div><ModalActions onClose={onClose} primary="Record handoff" /></form>}
-    {state.type === "report-incident" && <form onSubmit={onSubmit("report_incident")} className="modal-form"><div className="form-grid"><Field label="Event (if applicable)" name="eventId" as="select" options={[{ value: "", label: "Not event-specific" }, ...data.events.map((item) => ({ value: item.id, label: `${item.title} · ${displayDate(item.date)}` }))]} /><Field label="Equipment (if applicable)" name="assetId" as="select" options={[{ value: "", label: "No equipment selected" }, ...data.assets.map((item) => ({ value: item.id, label: `${item.assetCode} · ${item.name}` }))]} /><Field label="Issue category" name="category" as="select" required options={data.categories?.incidents?.length ? data.categories.incidents : categoryDefaults.incidents} /><Field label="Severity" name="severity" as="select" required options={["Low", "Medium", "High", "Critical"]} /></div><Field label="What happened?" name="description" as="textarea" required minLength={1} placeholder="Describe the issue and its impact" /><Field label="Immediate action taken" name="immediateAction" as="textarea" placeholder="Steps taken to keep people or equipment safe" /><IncidentPhotosField /><div className="modal-help">Your report and photos are visible to you and the administrator/director. Equipment managers can report equipment damage.</div><ModalActions onClose={onClose} primary="Submit incident" /></form>}
+    {state.type === "report-incident" && <form onSubmit={onSubmit("report_incident")} className="modal-form"><div className="form-grid"><Field label="Event (if applicable)" name="eventId" as="select" defaultValue={state.id ?? ""} options={[{ value: "", label: "Not event-specific" }, ...data.events.map((item) => ({ value: item.id, label: `${item.title} · ${displayDate(item.date)}` }))]} /><Field label="Equipment (if applicable)" name="assetId" as="select" options={[{ value: "", label: "No equipment selected" }, ...data.assets.map((item) => ({ value: item.id, label: `${item.assetCode} · ${item.name}` }))]} /><Field label="Issue category" name="category" as="select" required options={data.categories?.incidents?.length ? data.categories.incidents : categoryDefaults.incidents} /><Field label="Severity" name="severity" as="select" required options={["Low", "Medium", "High", "Critical"]} /></div><Field label="What happened?" name="description" as="textarea" required minLength={1} placeholder="Describe the issue and its impact" /><Field label="Immediate action taken" name="immediateAction" as="textarea" placeholder="Steps taken to keep people or equipment safe" /><IncidentPhotosField /><div className="modal-help">Your report and photos are visible to you and the administrator/director. Equipment managers can report equipment damage.</div><ModalActions onClose={onClose} primary="Submit incident" /></form>}
     {state.type === "flag-check" && <form onSubmit={onSubmit("complete_checklist_item")} className="modal-form"><div className="context-callout danger-callout"><AlertTriangle size={17} /><span><strong>{data.checklistItems.find((item) => item.id === state.id)?.label ?? "Required check"}</strong><small>This will keep the event marked as needing attention.</small></span></div><Field label="Describe the failed check" name="note" as="textarea" required minLength={5} placeholder="What failed and who has been notified?" /><ModalActions onClose={onClose} primary="Report issue" /></form>}
     {state.type === "resolve-incident" && <form onSubmit={onSubmit("resolve_incident")} className="modal-form"><div className="context-callout"><CheckCircle2 size={17} /><span><strong>{incident?.category}</strong><small>{incident?.description}</small></span></div><Field label="Action taken to complete the job" name="resolution" as="textarea" required minLength={1} placeholder="What was repaired, replaced, or followed up?" /><ModalActions onClose={onClose} primary="Record resolution" /></form>}{state.type === "complete-own-incident" && incident && <form onSubmit={onSubmit("complete_own_incident")} className="modal-form"><input type="hidden" name="incidentId" value={incident.id} /><div className="context-callout"><CheckCircle2 size={17} /><span><strong>{incident.category}</strong><small>{incident.description}</small></span></div><Field label="What did you do to fix it?" name="resolution" as="textarea" required minLength={1} placeholder="Describe the repair or action that completed this job" /><IncidentPhotosField initialValue={incident.photos ?? []} /><ModalActions onClose={onClose} primary="Mark job completed" /></form>}{state.type === "edit-incident" && incident && <form onSubmit={onSubmit("update_incident")} className="modal-form"><input type="hidden" name="incidentId" value={incident.id} /><div className="form-grid"><Field label="Event (if applicable)" name="eventId" as="select" options={[{ value: "", label: "Not event-specific" }, ...data.events.map((item) => ({ value: item.id, label: `${item.title} · ${displayDate(item.date)}` }))]} defaultValue={incident.eventId ?? ""} /><Field label="Equipment (if applicable)" name="assetId" as="select" options={[{ value: "", label: "No equipment selected" }, ...data.assets.map((item) => ({ value: item.id, label: `${item.assetCode} · ${item.name}` }))]} defaultValue={incident.assetId ?? ""} /><Field label="Issue category" name="category" as="select" required options={[...(data.categories?.incidents?.length ? data.categories.incidents : categoryDefaults.incidents), ...(incident.category && !(data.categories?.incidents ?? categoryDefaults.incidents).includes(incident.category) ? [incident.category] : [])]} defaultValue={incident.category} /><Field label="Severity" name="severity" as="select" required options={["Low", "Medium", "High", "Critical"]} defaultValue={incident.severity} /><Field label="Status" name="status" as="select" required options={["Open", "Acknowledged", "In progress", "Resolved", "Closed"]} defaultValue={incident.status} /></div><Field label="What happened?" name="description" as="textarea" required minLength={1} defaultValue={incident.description} /><Field label="Immediate action taken" name="immediateAction" as="textarea" defaultValue={incident.immediateAction ?? ""} /><IncidentPhotosField initialValue={incident.photos ?? []} /><Field label="Resolution notes" name="resolution" as="textarea" defaultValue={incident.resolution ?? ""} /><div className="modal-help">You can edit this record even after it has been resolved or closed.</div><ModalActions onClose={onClose} primary="Save incident changes" /></form>}
     {state.type === "create-sop" && <form onSubmit={onSubmit("save_rich_sop")} className="modal-form rich-sop-form"><div className="form-grid"><Field label="Procedure title" name="title" required placeholder="e.g. Wireless microphone check" /><Field label="Category" name="category" as="select" options={data.categories?.sops?.length ? data.categories.sops : categoryDefaults.sops} /></div><Field label="Purpose and scope" name="purpose" as="textarea" placeholder="Explain when this procedure is used and who it is for" /><RichSopEditor mode={context.mode} initialBlocks={[]} /><label className="checkbox-field"><input type="checkbox" name="availableToAll" defaultChecked /><span>Available to all team members</span></label><fieldset className="crew-assignment-fieldset"><legend>Assign to specific team members</legend><p>When “Available to all” is off, only selected people can see this procedure.</p><div className="crew-assignment-grid">{people.map((person) => <label className="checkbox-field crew-assignment-option" key={person.id}><input type="checkbox" name="assignedUserIds" value={person.id} /><span><strong>{person.fullName}</strong><small>{person.jobTitle || person.role}</small></span></label>)}</div></fieldset><div className="modal-help">Saved as a draft. A technical lead must verify local instructions before publishing.</div><ModalActions onClose={onClose} primary="Save SOP draft" /></form>}
