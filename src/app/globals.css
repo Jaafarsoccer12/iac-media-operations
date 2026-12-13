@@ -1954,7 +1954,8 @@ html[data-theme="dark"] .chat-mention-text { color: #c7d3ff; background: rgba(11
 .chat-message-content .chat-message-bubble > p { margin: 0; padding: 5px 8px; border: 0; border-radius: inherit; color: inherit; background: transparent; font-size: 13px; line-height: 1.35; }
 .chat-message-bubble:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 .chat-message-bubble.is-new-arrival { animation: chat-message-arrive .38s cubic-bezier(.2,.8,.25,1) both; }
-.chat-message-reactions { gap: 3px; margin: 2px 1px 0; }
+.chat-message-bubble.has-reactions { margin-bottom: 9px; }
+.chat-message-reactions { position: absolute; right: -8px; bottom: -10px; z-index: 2; display: flex; align-items: center; justify-content: flex-end; flex-wrap: nowrap; gap: 3px; width: max-content; max-width: min(70vw, 240px); margin: 0; }
 .chat-edited-label { display: inline-block; margin: 0 8px 4px; }
 .chat-message-context-actions { position: absolute; bottom: calc(100% + 6px); left: 0; z-index: 20; display: flex; align-items: center; gap: 5px; padding: 4px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); box-shadow: var(--shadow); }
 .chat-message-row.is-own .chat-message-context-actions { right: 0; left: auto; }
