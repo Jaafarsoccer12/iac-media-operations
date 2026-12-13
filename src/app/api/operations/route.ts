@@ -30,7 +30,7 @@ const checklistTemplateUpdateSchema = checklistTemplateSchema.extend({ templateI
 const checklistTemplateIdSchema = z.object({ templateId: z.string().min(1) });
 const quickAssignChecklistSchema = z.object({ templateId: z.string().min(1), eventId: z.string().min(1), userId: z.string().min(1), tasks: z.array(checklistTemplateTaskSchema).min(1).max(60) });
 const deleteEventSchema = z.object({ eventId: z.string().min(1) });
-const assetSchema = z.object({ assetCode: z.string().trim().min(3).max(40), name: z.string().trim().min(2).max(120), category: z.string().min(1), location: z.string().max(120).default(""), model: z.string().max(100).default(""), serial: z.string().max(100).default(""), quantity: z.coerce.number().int().min(1).max(10000).default(1), condition: z.enum(["Good", "Needs service", "Damaged"]).default("Good"), notes: z.string().max(1000).default("") });
+const assetSchema = z.object({ assetCode: z.string().trim().min(3).max(40), name: z.string().trim().min(2).max(120), category: z.string().min(1), location: z.string().max(120).default(""), manufacturer: z.string().max(100).default(""), model: z.string().max(100).default(""), serial: z.string().max(100).default(""), quantity: z.coerce.number().int().min(1).max(10000).default(1), condition: z.enum(["Good", "Needs service", "Damaged"]).default("Good"), notes: z.string().max(1000).default("") });
 const assetUpdateSchema = z.object({ assetId: z.string().min(1) }).merge(assetSchema);
 const deleteAssetSchema = z.object({ assetId: z.string().min(1) });
 const equipmentHistoryDeleteSchema = z.object({ assetId: z.string().min(1), loanId: z.string().min(1).optional() });
@@ -82,7 +82,8 @@ class AppError extends Error {
 }
 async function syncEquipmentSheetRow(values: z.infer<typeof assetSchema>) {
   try {
-    return await syncNewEquipmentToSheet({ assetCode: values.assetCode, serial: values.serial, category: values.category, model: values.model, name: values.name, quantity: values.quantity, notes: values.notes });
+    const manufacturerModel = [values.manufacturer, values.model].filter(Boolean).join(" · ");
+    return await syncNewEquipmentToSheet({ assetCode: values.assetCode, serial: values.serial, category: values.category, model: manufacturerModel, name: values.name, quantity: values.quantity, notes: values.notes });
   } catch (error) {
     throw new AppError(error instanceof Error ? error.message : "Google Sheets could not save the equipment item.", 503);
   }
@@ -671,7 +672,7 @@ async function runDemo(action: string, payload: Record<string, unknown>, user: {
         const activeAssetLoans = data.loans.filter((loan) => loan.assetId === asset.id && !loan.returnAt);
         const activeLoanQuantity = activeAssetLoans.reduce((sum, loan) => sum + (loan.quantity ?? 1), 0);
         if (values.quantity < activeLoanQuantity) throw new AppError(`Quantity cannot be lower than the ${activeLoanQuantity} unit${activeLoanQuantity === 1 ? "" : "s"} currently borrowed.`, 409);
-        Object.assign(asset, { assetCode: values.assetCode, name: values.name, category: values.category, location: values.location, model: values.model, serial: values.serial, quantity: values.quantity, condition: values.condition, notes: values.notes });
+        Object.assign(asset, { assetCode: values.assetCode, name: values.name, category: values.category, location: values.location, manufacturer: values.manufacturer, model: values.model, serial: values.serial, quantity: values.quantity, condition: values.condition, notes: values.notes });
         if (!["Missing", "Retired"].includes(asset.status)) asset.status = values.condition !== "Good" ? "Under maintenance" : activeLoanQuantity >= values.quantity ? "Checked out" : "Available";
         asset.currentCustodianId = new Set(activeAssetLoans.map((loan) => loan.borrowerId)).size === 1 ? activeAssetLoans[0]?.borrowerId : undefined;
         const activeLoan = data.loans.find((loan) => loan.assetId === asset.id && !loan.returnAt);
@@ -1160,7 +1161,7 @@ async function runSupabase(action: string, payload: Record<string, unknown>, use
       requireCapability(user.accessRoles ?? user.role, "manage_equipment_inventory");
       const values = record(assetSchema, p);
       const sheetSynced = await syncEquipmentSheetRow(values);
-      const { data, error } = await supabase.from("equipment_assets").insert({ asset_code: values.assetCode, name: values.name, category: values.category, storage_location: values.location, model: values.model, serial_number: values.serial, quantity: values.quantity, condition: values.condition, status: values.condition === "Good" ? "Available" : "Under maintenance", notes: values.notes, created_by: user.id }).select("id").single();
+      const { data, error } = await supabase.from("equipment_assets").insert({ asset_code: values.assetCode, name: values.name, category: values.category, storage_location: values.location, manufacturer: values.manufacturer, model: values.model, serial_number: values.serial, quantity: values.quantity, condition: values.condition, status: values.condition === "Good" ? "Available" : "Under maintenance", notes: values.notes, created_by: user.id }).select("id").single();
       fail(error); return { ok: true, id: data?.id, sheetSynced };
     }
     case "update_asset": {
@@ -1170,7 +1171,7 @@ async function runSupabase(action: string, payload: Record<string, unknown>, use
       fail(currentError);
       if (!current) throw new AppError("Equipment record not found.", 404);
       const status = ["Missing", "Retired"].includes(current.status) ? current.status : values.condition === "Good" ? "Available" : "Under maintenance";
-      const { error } = await supabase.from("equipment_assets").update({ asset_code: values.assetCode, name: values.name, category: values.category, storage_location: values.location, model: values.model, serial_number: values.serial, quantity: values.quantity, condition: values.condition, status: status as AppData["assets"][number]["status"], notes: values.notes }).eq("id", values.assetId);
+      const { error } = await supabase.from("equipment_assets").update({ asset_code: values.assetCode, name: values.name, category: values.category, storage_location: values.location, manufacturer: values.manufacturer, model: values.model, serial_number: values.serial, quantity: values.quantity, condition: values.condition, status: status as AppData["assets"][number]["status"], notes: values.notes }).eq("id", values.assetId);
       fail(error); return { ok: true };
     }
     case "delete_asset": {

@@ -15,6 +15,7 @@ export type Asset = {
   id: string; assetCode: string; name: string; category: string; location: string;
   imagePath?: string;
   quantity?: number;
+  manufacturer?: string;
   condition: "Good" | "Needs service" | "Damaged"; status: "Available" | "Reserved" | "Checked out" | "Under maintenance" | "Damaged" | "Missing" | "Retired";
   model: string; serial: string; notes: string; currentCustodianId?: string;
 };

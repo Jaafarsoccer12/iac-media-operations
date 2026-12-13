@@ -237,9 +237,15 @@ test("checklist template names may be reused across program stages, but not with
 test("equipment manager controls equipment while borrowers see only their own loans", async () => {
   const created = await action(cookies["demo-ameen"], "create_asset", {
     assetCode: "IAC-TEST-001", name: "Integration Test Camera", category: "Camera", location: "Test room",
-    model: "Test model", serial: "TEST-001", condition: "Good", notes: "Temporary API test asset.",
+    manufacturer: "Test Manufacturer", model: "Test model", serial: "TEST-001", quantity: 3, condition: "Good", notes: "Temporary API test asset.",
   });
   assert.equal(created.response.status, 200, created.json.error);
+
+  const edited = await action(cookies["demo-ameen"], "update_asset", {
+    assetId: created.json.id, assetCode: "IAC-TEST-001", name: "Integration Test Camera", category: "Camera", location: "Test room",
+    manufacturer: "Updated Manufacturer", model: "Test model", serial: "TEST-001", quantity: 3, condition: "Good", notes: "Edited test asset.",
+  });
+  assert.equal(edited.response.status, 200, edited.json.error);
 
   const denied = await action(cookies["demo-naqi"], "update_asset", {
     assetId: created.json.id, assetCode: "IAC-TEST-001", name: "Unauthorized edit", category: "Camera", location: "Test room",
@@ -260,7 +266,12 @@ test("equipment manager controls equipment while borrowers see only their own lo
   assert.ok(!zayn.json.data.loans.some((loan) => loan.id === issue.json.id));
   assert.ok(!zayn.json.data.assets.some((asset) => asset.id === created.json.id));
   const ameen = await request("/api/bootstrap", { cookie: cookies["demo-ameen"] });
-  assert.ok(ameen.json.data.assets.some((asset) => asset.id === created.json.id));
+  const savedAsset = ameen.json.data.assets.find((asset) => asset.id === created.json.id);
+  assert.ok(savedAsset);
+  assert.equal(savedAsset.manufacturer, "Updated Manufacturer");
+  assert.equal(savedAsset.model, "Test model");
+  assert.equal(savedAsset.serial, "TEST-001");
+  assert.equal(savedAsset.quantity, 3);
   assert.ok(ameen.json.data.loans.some((loan) => loan.id === issue.json.id));
 });
 
