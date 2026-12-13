@@ -1,11 +1,12 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import NextImage from "next/image";
 import {
   Activity, AlarmClock, AlertTriangle, ArrowDownToLine, ArrowRight, Bell, BookOpen, CalendarDays, Check,
   CheckCircle2, ChevronDown, ClipboardCheck, Clock3, FileText, GripHorizontal, HardDrive, Headphones, ImagePlus, LayoutDashboard,
-  LogOut, Mail, Menu, MessageCircle, Moon, MoreVertical, Paperclip, Pencil, Phone, Plus, QrCode, Radio, RefreshCw, Reply, ScanLine, Search, Send, Settings2, ShieldCheck, Sparkles, Sun, Trash2, Users, Video, Wifi, WifiOff, Wrench, X,
+  LogOut, Mail, Maximize2, Menu, MessageCircle, Minimize2, Moon, MoreVertical, Paperclip, Pencil, Phone, Plus, QrCode, Radio, RefreshCw, Reply, ScanLine, Search, Send, Settings2, ShieldCheck, Sparkles, Sun, Trash2, Users, Video, Wifi, WifiOff, Wrench, X,
 } from "lucide-react";
 import * as QRCode from "qrcode";
 import { can, eventReadiness } from "@/lib/policy.mjs";
@@ -1628,6 +1629,21 @@ function CrewChatPage({ user, mode }: { user: Profile; mode: SessionContext["mod
 }
 
 function EventDayPanel({ data, user, currentTime, setPage, openModal, run }: { data: AppData; user: Profile; currentTime: number; setPage: (page: PageKey) => void; openModal: (state: ModalState) => void; run: (action: string, payload?: Record<string, unknown>) => Promise<void> }) {
+  const [expanded, setExpanded] = useState(false);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!expanded) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const closeOnEscape = (event: KeyboardEvent) => { if (event.key === "Escape") setExpanded(false); };
+    window.addEventListener("keydown", closeOnEscape);
+    closeButtonRef.current?.focus();
+    return () => {
+      window.removeEventListener("keydown", closeOnEscape);
+      document.body.style.overflow = previousOverflow;
+      window.requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(".event-day-expand")?.focus());
+    };
+  }, [expanded]);
   const manager = hasManagerAccess(user.accessRoles, user.role);
   const today = localCalendarDate();
   const event = data.events.find((item) => item.startedAt && !item.endedAt && item.status !== "Cancelled")
@@ -1638,28 +1654,42 @@ function EventDayPanel({ data, user, currentTime, setPage, openModal, run }: { d
   const incomplete = tasks.filter((item) => item.status !== "Complete");
   const urgent = incomplete.filter((item) => isRequiredPhaseOverdue(item, event!, phases));
   const nextAlarm = data.timeAlarms.filter((alarm) => alarm.userId === user.id && !alarm.cancelledAt && !alarm.completedAt).sort((a, b) => a.fireAt.localeCompare(b.fireAt))[0];
+  const eventCrew = event ? data.assignments.filter((assignment) => assignment.eventId === event.id) : [];
   const canManageEvent = can(user.accessRoles ?? user.role, "manage_events");
   const eventIsToday = event?.date === today;
-  return <section className={`event-day-panel ${event?.startedAt && !event.endedAt ? "is-live" : ""}`} aria-label="Event day quick view">
+  const isFullscreen = expanded;
+  const visibleTasks = isFullscreen ? incomplete : incomplete.slice(0, 4);
+  const taskRows = visibleTasks.map((item) => {
+    const late = isRequiredPhaseOverdue(item, event!, phases);
+    const owner = data.profiles.find((person) => person.id === item.userId);
+    return <div className={`event-day-task ${late ? "is-urgent" : ""}`} key={item.id}>
+      <span><strong>{item.label}</strong><small>{late ? "Must be done immediately" : `${item.programPhase ?? phases[0]} · ${manager ? owner?.fullName ?? "Crew" : "Your task"}`}</small></span>
+      {(manager || item.userId === user.id) && <button type="button" className="icon-button" title="Mark complete" aria-label={`Complete ${item.label}`} onClick={() => void run("complete_checklist_item", { itemId: item.id, status: "Complete" })}><Check size={15} /></button>}
+    </div>;
+  });
+  const panel = <section className={`event-day-panel ${event?.startedAt && !event.endedAt ? "is-live" : ""} ${isFullscreen ? "is-expanded" : ""}`} aria-label={isFullscreen ? "Full-screen event day dashboard" : "Event day quick view"} role={isFullscreen ? "dialog" : undefined} aria-modal={isFullscreen || undefined} aria-labelledby="event-day-title">
+    {isFullscreen && <div className="event-day-expanded-head"><div><span className="eyebrow">LIVE PROGRAM CONTROL</span><span className="event-day-expanded-status">{event?.startedAt && !event.endedAt ? "Program in progress" : "Event day dashboard"}</span></div><button ref={closeButtonRef} type="button" className="button button-quiet event-day-exit" onClick={() => setExpanded(false)} aria-label="Close full-screen event day dashboard" title="Exit full-screen view"><Minimize2 size={17} />Close</button></div>}
     <div className="event-day-main">
-      <div className="event-day-kicker"><span className="event-day-live-dot" />{event?.startedAt && !event.endedAt ? "PROGRAM IN PROGRESS" : eventIsToday ? "TODAY’S PROGRAM" : "NEXT PROGRAM"}<span className="event-day-phase"><Clock3 size={13} />{phase}</span></div>
-      {event ? <><h2>{event.title}</h2><p><CalendarDays size={14} />{displayDate(event.date)} · {eventTimeRange(event)} · {event.venue || "Venue to be confirmed"}</p><div className="event-day-actions">
+      <div className="event-day-kicker"><span className="event-day-live-dot" />{event?.startedAt && !event.endedAt ? "PROGRAM IN PROGRESS" : eventIsToday ? "TODAY’S PROGRAM" : "NEXT PROGRAM"}<span className="event-day-phase"><Clock3 size={13} />{phase}</span>{!isFullscreen && <button type="button" className="icon-button event-day-expand" onClick={() => setExpanded(true)} aria-label="Expand event day dashboard to full screen" title="Expand to full screen"><Maximize2 size={16} /></button>}</div>
+      {event ? <><h2 id="event-day-title">{event.title}</h2><p><CalendarDays size={14} />{displayDate(event.date)} · {eventTimeRange(event)} · {event.venue || "Venue to be confirmed"}</p><div className="event-day-actions">
         <button type="button" className="button button-small button-quiet" onClick={() => openModal({ type: "show-event", id: event.id })}>Event details</button>
         {canManageEvent && event.status === "Published" && !event.startedAt && eventIsToday && <button type="button" className="button button-small button-primary" onClick={() => void run("start_event_program", { eventId: event.id })}>Start program</button>}
         {canManageEvent && event.startedAt && !event.endedAt && <button type="button" className="button button-small button-danger" onClick={() => { if (window.confirm(`End the program “${event.title}” and notify its crew?`)) void run("end_event_program", { eventId: event.id }); }}>End program</button>}
         {can(user.accessRoles ?? user.role, "report_incidents") && <button type="button" className="button button-small button-quiet" onClick={() => { setPage("incidents"); openModal({ type: "report-incident", id: event.id }); }}><AlertTriangle size={14} />Report issue</button>}
         <button type="button" className="button button-small button-quiet" onClick={() => setPage("equipment")}><HardDrive size={14} />Equipment</button>
-      </div></> : <><h2>No upcoming program</h2><p>When a program is scheduled, its phase and quick actions will appear here.</p></>}
+      </div></> : <><h2 id="event-day-title">No upcoming program</h2><p>When a program is scheduled, its phase and quick actions will appear here.</p></>}
       {event && manager && canManageEvent && <div className="event-day-phase-controls"><span>Current phase</span><ProgramPhaseButtons data={data} event={event} onSelect={(programPhase) => void run("set_event_program_phase", { eventId: event.id, programPhase })} /></div>}
     </div>
     <aside className="event-day-side">
       <div className="event-day-checks"><div className="event-day-side-title"><span><ClipboardCheck size={14} />Checklist</span><strong className={urgent.length ? "danger-text" : ""}>{urgent.length ? `${urgent.length} urgent` : `${incomplete.length} open`}</strong></div>
-        {incomplete.length ? <div className="event-day-task-list">{incomplete.slice(0, 4).map((item) => { const late = isRequiredPhaseOverdue(item, event!, phases); const owner = data.profiles.find((person) => person.id === item.userId); return <div className={`event-day-task ${late ? "is-urgent" : ""}`} key={item.id}><span><strong>{item.label}</strong><small>{late ? "Must be done immediately" : `${item.programPhase ?? phases[0]} · ${manager ? owner?.fullName ?? "Crew" : "Your task"}`}</small></span>{(manager || item.userId === user.id) && <button type="button" className="icon-button" title="Mark complete" aria-label={`Complete ${item.label}`} onClick={() => void run("complete_checklist_item", { itemId: item.id, status: "Complete" })}><Check size={15} /></button>}</div>; })}</div> : <div className="event-day-empty">{event ? "No open checklist tasks for you." : "Checklist tasks will show here."}</div>}
+        {incomplete.length ? <div className="event-day-task-list">{taskRows}{!isFullscreen && incomplete.length > 4 && <span className="event-day-more-tasks">+{incomplete.length - 4} more open tasks · expand to view all</span>}</div> : <div className="event-day-empty">{event ? "No open checklist tasks for you." : "Checklist tasks will show here."}</div>}
         {event && <button type="button" className="text-button event-day-link" onClick={() => setPage("checklists")}>Open checklist <ArrowRight size={13} /></button>}
       </div>
       <div className="event-day-alarm"><span><AlarmClock size={14} />Next alarm</span>{nextAlarm ? <><strong>{formatAlarmCountdown(nextAlarm.fireAt, currentTime)}</strong><small>{nextAlarm.description}</small></> : <small>No alarm assigned to you</small>}</div>
+      {isFullscreen && event && <div className="event-day-expanded-crew"><div className="event-day-side-title"><span><Users size={15} />Assigned crew</span><strong>{eventCrew.length}</strong></div>{eventCrew.length ? <div className="event-day-crew-list">{eventCrew.map((assignment) => { const member = data.profiles.find((person) => person.id === assignment.userId); return <div className="event-day-crew-row" key={assignment.id}><ProfileAvatar name={member?.fullName ?? "Crew member"} src={member?.avatarUrl} className="avatar event-day-crew-avatar" /><span><strong>{member?.fullName ?? "Crew member"}</strong><small>{assignment.roleName}</small></span><StatusPill tone={assignment.response === "Accepted" ? "success" : assignment.response === "Declined" ? "danger" : "warning"}>{assignment.response === "Accepted" ? "Attending" : assignment.response === "Declined" ? "Can't attend" : "Awaiting reply"}</StatusPill></div>; })}</div> : <div className="event-day-empty">No crew has been assigned yet.</div>}</div>}
     </aside>
   </section>;
+  return isFullscreen ? createPortal(<div className="event-day-fullscreen-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setExpanded(false); }}>{panel}</div>, document.body) : panel;
 }
 
 function Dashboard({ data, user, setPage, currentTime, run, openModal }: { data: AppData; user: Profile; setPage: (page: PageKey) => void; currentTime: number; run: (action: string, payload?: Record<string, unknown>) => Promise<void>; openModal: (state: ModalState) => void }) {
