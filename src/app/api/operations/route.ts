@@ -4,7 +4,7 @@ import { getSessionContext } from "@/lib/auth";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { addAudit, updateDemoStore } from "@/lib/store";
 import { can, canIssueEquipment } from "@/lib/policy.mjs";
-import type { AppData, AppRole, ChecklistAutoRule, ChecklistItem, ChecklistTemplate, ChecklistTemplateTask, EquipmentLoan, EquipmentTemplate, EquipmentTemplateItem, Incident, MediaEvent } from "@/lib/types";
+import type { AppData, AppRole, CalendarTask, ChecklistAutoRule, ChecklistItem, ChecklistTemplate, ChecklistTemplateTask, EquipmentLoan, EquipmentTemplate, EquipmentTemplateItem, Incident, MediaEvent } from "@/lib/types";
 import { hasAccessRole, hasManagerAccess } from "@/lib/roles";
 import { syncNewEquipmentToSheet } from "@/lib/google-sheets-equipment";
 import { hasChecklistTemplateNameConflict } from "@/lib/checklist-templates.mjs";
@@ -21,12 +21,15 @@ const eventSchema = z.object({
   livestream: z.boolean().default(false), recording: z.boolean().default(false), photography: z.boolean().default(false),
   publicInfo: z.string().max(1200).default(""), privateNotes: z.string().max(3000).default(""),
 });
-const checklistItemCreateSchema = z.object({ eventId: z.string().min(1), userId: z.string().min(1), label: z.string().trim().min(2).max(240), required: z.preprocess((value) => value === true || value === "true" || value === "on", z.boolean()), programPhase: z.enum(CHECKLIST_PROGRAM_PHASES).optional() });
+const checklistItemCreateSchema = z.object({ eventId: z.string().min(1), userId: z.string().min(1), label: z.string().trim().min(2).max(240), required: z.preprocess((value) => value === true || value === "true" || value === "on", z.boolean()), programPhase: z.string().trim().min(2).max(80).optional() });
 const checklistItemUpdateSchema = checklistItemCreateSchema.omit({ eventId: true, userId: true }).extend({ itemId: z.string().min(1) });
-const eventProgramPhaseSchema = z.object({ eventId: z.string().min(1), programPhase: z.enum(CHECKLIST_PROGRAM_PHASES) });
+const eventProgramPhaseSchema = z.object({ eventId: z.string().min(1), programPhase: z.string().trim().min(2).max(80) });
+const programPhasesSchema = z.object({ oldPhases: z.array(z.string().trim().min(2).max(80)).length(5), phases: z.array(z.string().trim().min(2).max(80)).length(5) }).superRefine(({ phases }, context) => {
+  if (new Set(phases.map((phase) => phase.toLocaleLowerCase())).size !== phases.length) context.addIssue({ code: "custom", path: ["phases"], message: "Each program phase needs a different name." });
+});
 const checklistItemDeleteSchema = z.object({ itemId: z.string().min(1) });
 const checklistTemplateTaskSchema = z.object({ id: z.string().min(1).max(80).optional(), label: z.string().trim().min(2).max(240), required: z.boolean().default(true) });
-const checklistTemplateSchema = z.object({ name: z.string().trim().min(2).max(120), category: z.enum(CHECKLIST_PROGRAM_PHASES).default("Pre-event"), tasks: z.array(checklistTemplateTaskSchema).min(1).max(60) });
+const checklistTemplateSchema = z.object({ name: z.string().trim().min(2).max(120), category: z.string().trim().min(2).max(80).default("Pre-event"), tasks: z.array(checklistTemplateTaskSchema).min(1).max(60) });
 const checklistTemplateUpdateSchema = checklistTemplateSchema.extend({ templateId: z.string().min(1) });
 const checklistTemplateIdSchema = z.object({ templateId: z.string().min(1) });
 const checklistAutoRuleSchema = z.object({ templateId: z.string().min(1), enabled: z.boolean(), recipientMode: z.enum(["all_event_crew", "selected_members"]), userIds: z.array(z.string().min(1)).max(100).default([]) }).superRefine((values, context) => {
@@ -34,6 +37,10 @@ const checklistAutoRuleSchema = z.object({ templateId: z.string().min(1), enable
 });
 const quickAssignChecklistSchema = z.object({ templateId: z.string().min(1), eventId: z.string().min(1), userId: z.string().min(1), tasks: z.array(checklistTemplateTaskSchema).min(1).max(60) });
 const deleteEventSchema = z.object({ eventId: z.string().min(1) });
+const calendarTaskSchema = z.object({ date: z.iso.date(), title: z.string().trim().min(2).max(160), details: z.string().trim().max(500).default(""), assignedUserId: z.preprocess((value) => value === "" || value == null ? undefined : value, z.string().min(1).optional()) });
+const calendarTaskUpdateSchema = calendarTaskSchema.extend({ taskId: z.string().min(1) });
+const calendarTaskIdSchema = z.object({ taskId: z.string().min(1) });
+const calendarTaskCompletionSchema = z.object({ taskId: z.string().min(1), completed: z.boolean() });
 const assetSchema = z.object({ assetCode: z.string().trim().min(3).max(40), name: z.string().trim().min(2).max(120), category: z.string().min(1), location: z.string().max(120).default(""), manufacturer: z.string().max(100).default(""), model: z.string().max(100).default(""), serial: z.string().max(100).default(""), quantity: z.coerce.number().int().min(1).max(10000).default(1), condition: z.enum(["Good", "Needs service", "Damaged"]).default("Good"), notes: z.string().max(1000).default("") });
 const assetUpdateSchema = z.object({ assetId: z.string().min(1) }).merge(assetSchema);
 const deleteAssetSchema = z.object({ assetId: z.string().min(1) });
@@ -339,12 +346,63 @@ async function runDemo(action: string, payload: Record<string, unknown>, user: {
         if (!mayManageCategories(user.accessRoles ?? user.role)) throw new AppError("Only the administrator, director, or equipment manager can manage categories.", 403);
         data.categories ??= structuredClone(defaultCategories);
         data.categories.productionRoles ??= [...defaultCategories.productionRoles];
-        if (values.categoryType === "checklists" && (values.categories.length !== CHECKLIST_PROGRAM_PHASES.length || CHECKLIST_PROGRAM_PHASES.some((phase) => !values.categories.includes(phase)))) throw new AppError("Keep all five program phases when changing their order.", 409);
         const categoryKey = categoryDataKey[values.categoryType];
         const existing = data.categories[categoryKey];
         if (values.categories.length !== existing.length || new Set(values.categories).size !== existing.length || existing.some((category) => !values.categories.includes(category))) throw new AppError("The category list changed. Reload it and try again.", 409);
+        if (values.categoryType === "checklists" && existing.length !== 5) throw new AppError("Keep all five program phases.", 409);
         data.categories[categoryKey] = values.categories;
         audit(data, user.id, `Reordered ${values.categoryType} categories`, "category", values.categoryType);
+        return { ok: true };
+      }
+      case "save_program_phases": {
+        requireCapability(user.accessRoles ?? user.role, "manage_events");
+        const values = record(programPhasesSchema, p);
+        const current = checklistPhases(data);
+        if (values.oldPhases.length !== current.length || current.some((phase, index) => phase !== values.oldPhases[index])) throw new AppError("The program phases changed. Reload the page and try again.", 409);
+        const rename = new Map(values.oldPhases.map((phase, index) => [phase, values.phases[index]]));
+        for (const event of data.events) event.programPhase = rename.get(event.programPhase ?? current[0]) ?? event.programPhase;
+        for (const item of data.checklistItems) item.programPhase = rename.get(item.programPhase ?? current[0]) ?? item.programPhase;
+        for (const template of data.checklistTemplates) template.category = rename.get(template.category ?? current[0]) ?? template.category;
+        data.categories ??= structuredClone(defaultCategories);
+        data.categories.checklists = values.phases;
+        audit(data, user.id, "Updated program phases", "category", "checklists");
+        return { ok: true };
+      }
+      case "create_calendar_task":
+      case "update_calendar_task": {
+        requireCapability(user.accessRoles ?? user.role, "manage_events");
+        const values = record(action === "create_calendar_task" ? calendarTaskSchema : calendarTaskUpdateSchema, p);
+        const activeProfileIds = new Set(data.profiles.filter((profile) => profile.active !== false).map((profile) => profile.id));
+        if (values.assignedUserId && !activeProfileIds.has(values.assignedUserId)) throw new AppError("Choose an active crew member.");
+        data.calendarTasks ??= [];
+        if (action === "create_calendar_task") {
+          const task: CalendarTask = { id: id(), date: values.date, title: values.title, details: values.details, assignedUserId: values.assignedUserId, createdBy: user.id, createdAt: now(), completedUserIds: [] };
+          data.calendarTasks.unshift(task);
+          audit(data, user.id, "Created calendar task", "calendar_task", task.id);
+          return { ok: true, id: task.id };
+        }
+        const task = data.calendarTasks.find((item) => item.id === (values as z.infer<typeof calendarTaskUpdateSchema>).taskId);
+        if (!task) throw new AppError("Calendar task not found.", 404);
+        Object.assign(task, { date: values.date, title: values.title, details: values.details, assignedUserId: values.assignedUserId });
+        audit(data, user.id, "Updated calendar task", "calendar_task", task.id);
+        return { ok: true };
+      }
+      case "delete_calendar_task": {
+        requireCapability(user.accessRoles ?? user.role, "manage_events");
+        const { taskId } = record(calendarTaskIdSchema, p);
+        const before = data.calendarTasks?.length ?? 0;
+        data.calendarTasks = (data.calendarTasks ?? []).filter((task) => task.id !== taskId);
+        if (before === data.calendarTasks.length) throw new AppError("Calendar task not found.", 404);
+        audit(data, user.id, "Deleted calendar task", "calendar_task", taskId);
+        return { ok: true };
+      }
+      case "set_calendar_task_completion": {
+        const values = record(calendarTaskCompletionSchema, p);
+        const task = (data.calendarTasks ?? []).find((item) => item.id === values.taskId);
+        if (!task) throw new AppError("Calendar task not found.", 404);
+        if (task.assignedUserId && task.assignedUserId !== user.id) throw new AppError("This calendar task is assigned to another crew member.", 403);
+        task.completedUserIds ??= [];
+        task.completedUserIds = values.completed ? [...new Set([...task.completedUserIds, user.id])] : task.completedUserIds.filter((memberId) => memberId !== user.id);
         return { ok: true };
       }
       case "set_event_response": {
@@ -473,7 +531,7 @@ async function runDemo(action: string, payload: Record<string, unknown>, user: {
         const profile = data.profiles.find((row) => row.id === values.userId && row.active !== false);
         if (!event || !profile) throw new AppError("Choose a valid event and active team member.");
         const phases = checklistPhases(data);
-        const programPhase = normalizeChecklistProgramPhase(values.programPhase) ?? normalizeChecklistProgramPhase(event.programPhase) ?? phases[0];
+        const programPhase = normalizeChecklistProgramPhase(values.programPhase, phases) ?? normalizeChecklistProgramPhase(event.programPhase, phases) ?? phases[0];
         validateChecklistPhase(data, programPhase);
         const item: ChecklistItem = { id: id(), eventId: event.id, userId: profile.id, label: values.label, required: values.required, status: "Outstanding", programPhase };
         data.checklistItems.push(item);
@@ -601,7 +659,7 @@ async function runDemo(action: string, payload: Record<string, unknown>, user: {
         const assignment = data.assignments.find((item) => item.eventId === event.id && item.userId === person.id);
         const tasks = normalizeTemplateTasks(values.tasks);
         const phases = checklistPhases(data);
-        const programPhase = normalizeChecklistProgramPhase(template.category) ?? normalizeChecklistProgramPhase(event.programPhase) ?? phases[0];
+        const programPhase = normalizeChecklistProgramPhase(template.category, phases) ?? normalizeChecklistProgramPhase(event.programPhase, phases) ?? phases[0];
         const created = tasks.map((task): ChecklistItem => ({ id: id(), eventId: event.id, assignmentId: assignment?.id, userId: person.id, label: task.label, required: task.required, status: "Outstanding", programPhase, sourceTemplateId: template.id }));
         data.checklistItems.push(...created);
         notify(data, person.id, "Checklist assigned", `${event.title} · ${template.name} · ${created.length} task${created.length === 1 ? "" : "s"}`, "checklists");
@@ -1057,9 +1115,56 @@ async function runSupabase(action: string, payload: Record<string, unknown>, use
     case "reorder_categories": {
       const values = record(categoryOrderSchema, p);
       if (!mayManageCategories(user.accessRoles ?? user.role)) throw new AppError("Only the administrator, director, or equipment manager can manage categories.", 403);
-      if (values.categoryType === "checklists" && (values.categories.length !== CHECKLIST_PROGRAM_PHASES.length || CHECKLIST_PROGRAM_PHASES.some((phase) => !values.categories.includes(phase)))) throw new AppError("Keep all five program phases when changing their order.", 409);
+      if (values.categoryType === "checklists" && values.categories.length !== 5) throw new AppError("Keep all five program phases when changing their order.", 409);
       const { error } = await supabase.rpc("reorder_operation_categories", { p_category_type: values.categoryType, p_categories: values.categories });
       fail(error); return { ok: true };
+    }
+    case "save_program_phases": {
+      requireCapability(user.accessRoles ?? user.role, "manage_events");
+      const values = record(programPhasesSchema, p);
+      const { error } = await supabase.rpc("admin_save_checklist_phases", { p_old_phases: values.oldPhases, p_new_phases: values.phases });
+      fail(error); return { ok: true };
+    }
+    case "create_calendar_task":
+    case "update_calendar_task": {
+      requireCapability(user.accessRoles ?? user.role, "manage_events");
+      const values = record(action === "create_calendar_task" ? calendarTaskSchema : calendarTaskUpdateSchema, p);
+      if (values.assignedUserId) {
+        const { data: person, error: personError } = await supabase.from("profiles").select("id").eq("id", values.assignedUserId).eq("active", true).maybeSingle();
+        fail(personError);
+        if (!person) throw new AppError("Choose an active crew member.");
+      }
+      if (action === "create_calendar_task") {
+        const { data, error } = await supabase.from("calendar_tasks").insert({ task_date: values.date, title: values.title, details: values.details, assigned_user_id: values.assignedUserId ?? null, created_by: user.id }).select("id").single();
+        fail(error);
+        if (!data) throw new AppError("The calendar task could not be created.", 503);
+        return { ok: true, id: data.id };
+      }
+      const taskId = (values as z.infer<typeof calendarTaskUpdateSchema>).taskId;
+      const { error } = await supabase.from("calendar_tasks").update({ task_date: values.date, title: values.title, details: values.details, assigned_user_id: values.assignedUserId ?? null }).eq("id", taskId);
+      fail(error); return { ok: true };
+    }
+    case "delete_calendar_task": {
+      requireCapability(user.accessRoles ?? user.role, "manage_events");
+      const { taskId } = record(calendarTaskIdSchema, p);
+      const { data, error } = await supabase.from("calendar_tasks").delete().eq("id", taskId).select("id").maybeSingle();
+      fail(error);
+      if (!data) throw new AppError("Calendar task not found.", 404);
+      return { ok: true };
+    }
+    case "set_calendar_task_completion": {
+      const values = record(calendarTaskCompletionSchema, p);
+      const { data: task, error: taskError } = await supabase.from("calendar_tasks").select("id,assigned_user_id").eq("id", values.taskId).maybeSingle();
+      fail(taskError);
+      if (!task || (task.assigned_user_id && task.assigned_user_id !== user.id)) throw new AppError("This calendar task is not assigned to you.", 403);
+      if (values.completed) {
+        const { error } = await supabase.from("calendar_task_completions").upsert({ task_id: values.taskId, user_id: user.id, completed_at: now() }, { onConflict: "task_id,user_id" });
+        fail(error);
+      } else {
+        const { error } = await supabase.from("calendar_task_completions").delete().eq("task_id", values.taskId).eq("user_id", user.id);
+        fail(error);
+      }
+      return { ok: true };
     }
     case "set_event_response": {
       const assignmentId = String(p.assignmentId ?? "");

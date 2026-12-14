@@ -6,17 +6,18 @@ export const CHECKLIST_PROGRAM_PHASES = Object.freeze([
   "After event",
 ]);
 
-export function normalizeChecklistProgramPhase(value) {
-  if (typeof value !== "string") return undefined;
-  const migrated = value === "During lecture" ? "During recitation" : value === "Special event" ? "After event" : value;
-  return CHECKLIST_PROGRAM_PHASES.includes(migrated) ? migrated : undefined;
+export function normalizeChecklistProgramPhase(value, allowedPhases) {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const migrated = value === "During lecture" ? "During recitation" : value === "Special event" ? "After event" : value.trim();
+  const allowed = Array.isArray(allowedPhases) ? allowedPhases : CHECKLIST_PROGRAM_PHASES;
+  return allowed.includes(migrated) ? migrated : undefined;
 }
 
 export function orderChecklistProgramPhases(values) {
   const ordered = [];
   for (const value of Array.isArray(values) ? values : []) {
-    const phase = normalizeChecklistProgramPhase(value);
+    const phase = normalizeChecklistProgramPhase(value, values);
     if (phase && !ordered.includes(phase)) ordered.push(phase);
   }
-  return [...ordered, ...CHECKLIST_PROGRAM_PHASES.filter((phase) => !ordered.includes(phase))];
+  return ordered.length ? ordered : [...CHECKLIST_PROGRAM_PHASES];
 }

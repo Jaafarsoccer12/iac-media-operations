@@ -46,6 +46,7 @@ function filterDemoData(data: AppData, userId: string, roles: AppRole[]): AppDat
     profiles: (equipmentManager || director ? data.profiles : data.profiles.filter((item) => item.id === userId || loanProfileIds.has(item.id) || eventCrewProfileIds.has(item.id))).map((item) => ({ ...item, email: "" })),
     events: data.events.map((item) => ({ ...item, privateNotes: director ? item.privateNotes : "" })),
     assignments: data.assignments,
+    calendarTasks: (data.calendarTasks ?? []).filter((task) => administrator || director || !task.assignedUserId || task.assignedUserId === userId).map((task) => administrator || director ? task : { ...task, completedUserIds: task.completedUserIds.filter((memberId) => memberId === userId) }),
     assets: equipmentManager ? data.assets : data.assets.filter((asset) => visibleAssetIds.has(asset.id)),
     loans: visibleLoans,
     checklistItems: ownChecklists,
@@ -81,9 +82,10 @@ export async function GET() {
   try {
     const supabase = await createSupabaseServerClient();
     const canManageEquipment = hasManagerAccess(context.user.accessRoles, context.user.role) || hasAccessRole(context.user.accessRoles, context.user.role, "Equipment Manager");
-    const [events, profiles, attendanceCrew, assignments, assets, loans, checklists, checklistTemplates, checklistAutoRules, equipmentTemplates, sops, incidents, notifications, timeAlarms, content, audit, privateNotes, categories, eventActivity] = await Promise.all([
+    const [events, profiles, profileCertifications, attendanceCrew, assignments, assets, loans, checklists, checklistTemplates, checklistAutoRules, equipmentTemplates, sops, incidents, notifications, timeAlarms, content, audit, privateNotes, categories, eventActivity, calendarTaskResult] = await Promise.all([
       supabase.from("events").select("*").order("event_date"),
       supabase.rpc("list_crew_profile_cards"),
+      supabase.rpc("list_crew_profile_certifications"),
       supabase.rpc("list_event_attendance_crew"),
       supabase.from("role_assignments").select("id, event_id, user_id, role_name, arrival_time, instructions, response_status, backup_user_id, service_history_hidden").order("created_at"),
       supabase.from("equipment_assets").select("*"),
@@ -101,6 +103,7 @@ export async function GET() {
       isStaff(context.user.role) ? supabase.from("event_private_notes").select("event_id, notes") : Promise.resolve({ data: [], error: null }),
       supabase.from("operation_categories").select("category_type, category_name, sort_order").order("category_type").order("sort_order"),
       hasManagerAccess(context.user.accessRoles, context.user.role) ? supabase.from("event_activity").select("id,event_id,actor_id,action,summary,metadata,occurred_at").order("occurred_at", { ascending: false }).limit(2000) : Promise.resolve({ data: [], error: null }),
+      supabase.from("calendar_tasks").select("id,task_date,title,details,assigned_user_id,created_by,created_at").order("task_date").order("created_at"),
     ]);
     const profileRows = rows<DbProfile>(profiles, "Team");
     const attendanceProfileRows = rows<DbAttendanceCrew>(attendanceCrew, "Event attendance crew");
@@ -130,19 +133,28 @@ export async function GET() {
     const privateNoteRows = rows(privateNotes as { data: { event_id: string; notes: string }[] | null; error: { message: string } | null }, "Private event notes");
     const categoryRows = rows<DbCategory>(categories, "Categories");
     const activityRows = rows<DbEventActivity>(eventActivity as { data: DbEventActivity[] | null; error: { message: string } | null }, "Event activity");
+    const calendarTaskRows = rows<{ id: string; task_date: string; title: string; details: string; assigned_user_id: string | null; created_by: string; created_at: string }>(calendarTaskResult, "Calendar tasks");
+    const calendarTaskIds = calendarTaskRows.map((task) => task.id);
+    const calendarCompletionResult = calendarTaskIds.length ? await supabase.from("calendar_task_completions").select("task_id,user_id").in("task_id", calendarTaskIds) : { data: [], error: null };
+    const calendarCompletionRows = rows<{ task_id: string; user_id: string }>(calendarCompletionResult, "Calendar task completion");
+    const completionsByTask = new Map<string, string[]>();
+    for (const completion of calendarCompletionRows) completionsByTask.set(completion.task_id, [...(completionsByTask.get(completion.task_id) ?? []), completion.user_id]);
+    const certificationRows = rows<{ user_id: string; certifications: string[] | null }>(profileCertifications, "Crew certifications");
+    const certificationsByUser = new Map(certificationRows.map((item) => [item.user_id, item.certifications ?? []]));
+    const programPhaseNames = orderChecklistProgramPhases(categoryRows.filter((row) => row.category_type === "checklists").sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)).map((row) => row.category_name));
     const noteByEvent = new Map(privateNoteRows.map((item) => [item.event_id, item.notes]));
 
     const canManage = hasManagerAccess(context.user.accessRoles, context.user.role);
     const data: AppData = {
-      profiles: [...profileRows.map((p) => { const accessRoles = normalizeAccessRoles(p.access_roles ?? undefined, p.role); return { id: p.id, fullName: p.full_name, email: p.email ?? "", phoneNumber: p.phone_number ?? undefined, username: p.username ?? undefined, avatarUrl: p.avatar_url ?? undefined, role: primaryAccessRole(accessRoles, p.role), accessRoles, qualification: p.qualification_status, jobTitle: p.job_title ?? undefined, active: p.active }; }), ...attendanceProfileRows.filter((p) => !profileRows.some((profile) => profile.id === p.id)).map((p) => { const accessRoles = normalizeAccessRoles(undefined, p.role); return { id: p.id, fullName: p.full_name, email: "", role: primaryAccessRole(accessRoles, p.role), accessRoles, jobTitle: p.job_title ?? undefined }; })],
-      events: eventRows.map((e) => ({ id: e.id, title: e.title, category: e.category, date: e.event_date, startTime: e.start_time ?? "", endTime: e.end_time ?? "", setupTime: e.setup_time ?? "", timeZone: e.time_zone, venue: e.venue, leadId: e.event_lead_id ?? "", description: e.description ?? "", livestream: e.livestream_required, recording: e.recording_required, photography: e.photography_required, status: e.status, publicInfo: e.public_information ?? "", privateNotes: noteByEvent.get(e.id) ?? "", programPhase: normalizeChecklistProgramPhase(e.current_program_phase) ?? "Pre-event", startedAt: e.started_at ?? undefined, endedAt: e.ended_at ?? undefined })),
+      profiles: [...profileRows.map((p) => { const accessRoles = normalizeAccessRoles(p.access_roles ?? undefined, p.role); return { id: p.id, fullName: p.full_name, email: p.email ?? "", phoneNumber: p.phone_number ?? undefined, username: p.username ?? undefined, avatarUrl: p.avatar_url ?? undefined, role: primaryAccessRole(accessRoles, p.role), accessRoles, qualification: p.qualification_status, certifications: certificationsByUser.get(p.id) ?? [], jobTitle: p.job_title ?? undefined, active: p.active }; }), ...attendanceProfileRows.filter((p) => !profileRows.some((profile) => profile.id === p.id)).map((p) => { const accessRoles = normalizeAccessRoles(undefined, p.role); return { id: p.id, fullName: p.full_name, email: "", role: primaryAccessRole(accessRoles, p.role), accessRoles, certifications: certificationsByUser.get(p.id) ?? [], jobTitle: p.job_title ?? undefined }; })],
+      events: eventRows.map((e) => ({ id: e.id, title: e.title, category: e.category, date: e.event_date, startTime: e.start_time ?? "", endTime: e.end_time ?? "", setupTime: e.setup_time ?? "", timeZone: e.time_zone, venue: e.venue, leadId: e.event_lead_id ?? "", description: e.description ?? "", livestream: e.livestream_required, recording: e.recording_required, photography: e.photography_required, status: e.status, publicInfo: e.public_information ?? "", privateNotes: noteByEvent.get(e.id) ?? "", programPhase: normalizeChecklistProgramPhase(e.current_program_phase, programPhaseNames) ?? programPhaseNames[0] ?? "Pre-event", startedAt: e.started_at ?? undefined, endedAt: e.ended_at ?? undefined })),
       assignments: assignmentRows.map((assignment) => ({ id: assignment.id, eventId: assignment.event_id, userId: assignment.user_id, roleName: assignment.role_name, arrivalTime: assignment.arrival_time ?? undefined, instructions: assignment.instructions ?? "", response: assignment.response_status, backupUserId: assignment.backup_user_id ?? undefined, serviceHistoryHidden: assignment.service_history_hidden ?? false })),
       assets: assetRows.map((a) => ({ id: a.id, assetCode: a.asset_code, name: a.name, category: a.category, location: a.storage_location ?? "", quantity: a.quantity ?? 1, condition: a.condition, status: a.status, manufacturer: a.manufacturer ?? "", model: a.model ?? "", serial: a.serial_number ?? "", notes: a.notes ?? "", currentCustodianId: a.current_custodian_id ?? undefined, imagePath: a.image_path ?? undefined })),
       loans: loanRows.map((loan) => { const returns = loan.equipment_loan_returns; const returned = Array.isArray(returns) ? returns[0] : returns; return { id: loan.id, assetId: loan.asset_id, borrowerId: loan.borrower_id, issuedBy: loan.issued_by, issuedAt: loan.issued_at, dueDate: loan.due_date ?? undefined, quantity: loan.quantity ?? 1, checkoutCondition: loan.checkout_condition, checkoutNotes: loan.checkout_notes, returnAt: returned?.returned_at, returnedBy: returned?.received_by, returnCondition: returned?.return_condition, returnNotes: returned?.notes }; }),
-      checklistItems: checklistRows.flatMap((c) => c.checklist_instances && (canManage || c.assigned_user_id === context.user.id) ? [{ id: c.id, eventId: c.checklist_instances.event_id, assignmentId: c.checklist_instances.assignment_id, userId: c.assigned_user_id ?? "", label: c.label, required: c.is_required, status: c.status, completedAt: c.completed_at ?? undefined, note: c.notes ?? undefined, verifiedBy: c.verified_by ?? undefined, clearedFromChecklist: c.cleared_from_checklist ?? false, serviceHistoryHidden: c.service_history_hidden ?? false, programPhase: normalizeChecklistProgramPhase(c.program_phase) ?? "Pre-event" }] : []),
+      checklistItems: checklistRows.flatMap((c) => c.checklist_instances && (canManage || c.assigned_user_id === context.user.id) ? [{ id: c.id, eventId: c.checklist_instances.event_id, assignmentId: c.checklist_instances.assignment_id, userId: c.assigned_user_id ?? "", label: c.label, required: c.is_required, status: c.status, completedAt: c.completed_at ?? undefined, note: c.notes ?? undefined, verifiedBy: c.verified_by ?? undefined, clearedFromChecklist: c.cleared_from_checklist ?? false, serviceHistoryHidden: c.service_history_hidden ?? false, programPhase: normalizeChecklistProgramPhase(c.program_phase, programPhaseNames) ?? programPhaseNames[0] ?? "Pre-event" }] : []),
       checklistTemplates: templateRows.map((template) => {
         const latest = [...(template.checklist_template_versions ?? [])].sort((a, b) => b.version - a.version)[0];
-        return { id: template.id, name: template.title, category: normalizeChecklistProgramPhase(template.category) ?? "Pre-event", createdBy: template.created_by, createdAt: template.created_at, updatedAt: template.updated_at, tasks: (latest?.checklist_template_items ?? []).sort((a, b) => a.step_order - b.step_order).map((task) => ({ id: task.id, label: task.label, required: task.is_required })) };
+        return { id: template.id, name: template.title, category: normalizeChecklistProgramPhase(template.category, programPhaseNames) ?? programPhaseNames[0] ?? "Pre-event", createdBy: template.created_by, createdAt: template.created_at, updatedAt: template.updated_at, tasks: (latest?.checklist_template_items ?? []).sort((a, b) => a.step_order - b.step_order).map((task) => ({ id: task.id, label: task.label, required: task.is_required })) };
       }),
       checklistAutoRules: autoRuleRows.map((rule) => ({ templateId: rule.template_id, enabled: rule.enabled, recipientMode: rule.recipient_mode, userIds: rule.user_ids ?? [] })),
       equipmentTemplates: equipmentTemplateRows.map((template) => ({ id: template.id, name: template.name, items: Array.isArray(template.items) ? template.items : [], createdBy: template.created_by, createdAt: template.created_at, updatedAt: template.updated_at })),
@@ -152,7 +164,7 @@ export async function GET() {
         equipment: categoryRows.filter((row) => row.category_type === "equipment").map((row) => row.category_name),
         sops: categoryRows.filter((row) => row.category_type === "sops").map((row) => row.category_name),
         incidents: categoryRows.filter((row) => row.category_type === "incidents").map((row) => row.category_name),
-        checklists: orderChecklistProgramPhases(categoryRows.filter((row) => row.category_type === "checklists").sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)).map((row) => row.category_name)),
+        checklists: programPhaseNames,
         events: categoryRows.filter((row) => row.category_type === "events").map((row) => row.category_name),
         productionRoles: categoryRows.filter((row) => row.category_type === "production_roles").sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)).map((row) => row.category_name),
       },
@@ -161,6 +173,7 @@ export async function GET() {
       content: contentRows.map((c) => ({ id: c.id, eventId: c.event_id, title: c.title, type: c.content_type, stage: c.stage, assignedEditor: c.assigned_editor_id ?? "", dueDate: c.due_date ?? "", reviewer: c.assigned_reviewer_id ?? "", link: c.storage_link ?? undefined })),
       audit: auditRows.map((a) => ({ id: a.id, actorId: a.actor_id ?? "", action: a.action, target: a.target_type, targetId: a.target_id ?? "", createdAt: a.created_at })),
       eventActivity: activityRows.map((a) => ({ id: a.id, eventId: a.event_id, actorId: a.actor_id, action: a.action, summary: a.summary, metadata: a.metadata ?? {}, occurredAt: a.occurred_at })),
+      calendarTasks: calendarTaskRows.map((task) => ({ id: task.id, date: task.task_date, title: task.title, details: task.details, assignedUserId: task.assigned_user_id ?? undefined, createdBy: task.created_by, createdAt: task.created_at, completedUserIds: completionsByTask.get(task.id) ?? [] })),
     };
     return NextResponse.json({ context, data: filterDemoData(data, context.user.id, normalizeAccessRoles(context.user.accessRoles, context.user.role)) });
   } catch (error) {

@@ -7,6 +7,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { sendWebPush } from "@/lib/web-push";
 import { CHAT_REACTION_EMOJIS, groupChatReactions, toggleChatReaction } from "@/lib/chat-reactions";
 import { firstUnreadChatMessageId } from "@/lib/operations-visibility.mjs";
+import { hasAccessRole } from "@/lib/roles";
 import type { ChatAttachment, ChatGroup, ChatMessage, ChatReactionEmoji, Profile } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -499,6 +500,7 @@ export async function PATCH(request: Request) {
 export async function DELETE(request: Request) {
   const context = await getSessionContext();
   if (!context) return messageError("Sign in to delete chat messages.", 401);
+  if (!hasAccessRole(context.user.accessRoles, context.user.role, "Administrator")) return messageError("Only an administrator can delete chat messages.", 403);
   let input: unknown;
   try { input = await request.json(); } catch { return messageError("Choose a message to delete."); }
   const parsed = deleteMessageSchema.safeParse(input);
@@ -507,11 +509,8 @@ export async function DELETE(request: Request) {
   if (context.mode === "demo") {
     try {
       await updateDemoStore((data) => {
-        const message = (data.chatMessages ?? []).find((item) => item.id === parsed.data.messageId && item.senderId === context.user.id);
-        if (!message) throw new Error("You can only delete your own messages.");
-        const withinGracePeriod = Date.now() - Date.parse(message.createdAt) < 10_000;
-        const hasBeenRead = (message.receipts ?? []).some((receipt) => receipt.userId !== context.user.id);
-        if (!withinGracePeriod && hasBeenRead) throw new Error("This message can no longer be deleted because it has been read.");
+        const message = (data.chatMessages ?? []).find((item) => item.id === parsed.data.messageId);
+        if (!message) throw new Error("This message is no longer available.");
         data.chatMessages = (data.chatMessages ?? []).filter((item) => item.id !== message.id);
       });
     } catch (error) {
@@ -525,21 +524,9 @@ export async function DELETE(request: Request) {
   const { data: message, error: messageErrorResult } = await admin.from("crew_chat_messages")
     .select("id,sender_id,created_at,attachments")
     .eq("id", parsed.data.messageId)
-    .eq("sender_id", context.user.id)
     .maybeSingle();
   if (messageErrorResult) return messageError("This message could not be checked for deletion.", 503);
-  if (!message) return messageError("You can only delete your own messages.", 403);
-
-  const { data: readers, error: receiptError } = await admin.from("crew_chat_message_receipts")
-    .select("user_id")
-    .eq("message_id", message.id)
-    .neq("user_id", context.user.id)
-    .limit(1);
-  if (receiptError) return messageError("Read status could not be checked, so the message was kept.", 503);
-  const withinGracePeriod = Date.now() - Date.parse(message.created_at) < 10_000;
-  if (!withinGracePeriod && (readers ?? []).length > 0) {
-    return messageError("This message can no longer be deleted because it has been read.", 409);
-  }
+  if (!message) return messageError("This message is no longer available.", 404);
 
   // Remove dependent receipts explicitly. Some deployed databases created this
   // table before its message foreign key used ON DELETE CASCADE.
@@ -548,10 +535,14 @@ export async function DELETE(request: Request) {
     .eq("message_id", message.id);
   if (receiptDeleteError) return messageError("This message's read receipts could not be cleared, so the message was kept.", 503);
 
+  const { error: reactionDeleteError } = await admin.from("crew_chat_message_reactions").delete().eq("message_id", message.id);
+  if (reactionDeleteError) return messageError("This message's reactions could not be cleared, so the message was kept.", 503);
+  const { error: mentionDeleteError } = await admin.from("crew_chat_mentions").delete().eq("message_id", message.id);
+  if (mentionDeleteError) return messageError("This message's mentions could not be cleared, so the message was kept.", 503);
+
   const { data: deleted, error: deleteError } = await admin.from("crew_chat_messages")
     .delete()
     .eq("id", message.id)
-    .eq("sender_id", context.user.id)
     .select("id")
     .maybeSingle();
   if (deleteError) return messageError("This message could not be deleted.", 503);
@@ -559,7 +550,7 @@ export async function DELETE(request: Request) {
 
   const attachmentPaths = ((message.attachments ?? []) as ChatAttachment[])
     .map((attachment) => attachment.path)
-    .filter((path): path is string => typeof path === "string" && path.startsWith(`${context.user.id}/chat/`));
+    .filter((path): path is string => typeof path === "string" && /^[0-9a-f-]{36}\/chat\//i.test(path));
   let warning: string | undefined;
   if (attachmentPaths.length) {
     const { error: storageError } = await admin.storage.from("crew-media").remove(attachmentPaths);

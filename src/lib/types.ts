@@ -1,7 +1,7 @@
 export type AppRole = "Administrator" | "Director" | "Videographer" | "Video Switcher Operator" | "Camera Operator" | "PTZ Camera Operator" | "Audio Operator" | "Equipment Manager" | "Video Operator" | "Photography";
 export type EventStatus = "Planning" | "Published" | "Completed" | "Cancelled";
 
-export type Profile = { id: string; fullName: string; email: string; phoneNumber?: string; role: AppRole; accessRoles?: AppRole[]; qualification?: string; jobTitle?: string; active?: boolean; username?: string; avatarUrl?: string };
+export type Profile = { id: string; fullName: string; email: string; phoneNumber?: string; role: AppRole; accessRoles?: AppRole[]; qualification?: string; certifications?: string[]; jobTitle?: string; active?: boolean; username?: string; avatarUrl?: string };
 export type MediaEvent = {
   id: string; title: string; category: string; date: string; startTime: string; endTime: string;
   setupTime: string; timeZone: string; venue: string; leadId: string; description: string; livestream: boolean;
@@ -41,9 +41,10 @@ export type ChatReplyPreview = { id: string; senderId: string; body: string; att
 export type ChatMessage = { id: string; conversationType: "all" | "direct" | "group"; senderId: string; recipientId?: string; groupId?: string; body: string; createdAt: string; editedAt?: string; mentions?: string[]; replyToId?: string; reply?: ChatReplyPreview; attachments?: ChatAttachment[]; receipts?: ChatReceipt[]; reactions?: ChatReaction[] };
 export type ChatGroup = { id: string; name: string; memberIds: string[]; createdBy: string; createdAt: string };
 export type EventActivity = { id: string; eventId: string; actorId: string | null; action: string; summary: string; occurredAt: string; metadata?: Record<string, unknown> };
+export type CalendarTask = { id: string; date: string; title: string; details: string; assignedUserId?: string; createdBy: string; createdAt: string; completedUserIds: string[] };
 export type TimeAlarm = { id: string; userId: string; createdBy: string; fireAt: string; description: string; triggeredAt?: string; cancelledAt?: string; completedAt?: string };
 export type ContentProject = { id: string; eventId: string; title: string; type: string; stage: string; assignedEditor: string; dueDate: string; reviewer: string; link?: string };
 export type AuditEntry = { id: string; actorId: string; action: string; target: string; targetId: string; createdAt: string };
-export type AppData = { profiles: Profile[]; events: MediaEvent[]; assignments: Assignment[]; assets: Asset[]; loans: EquipmentLoan[]; checklistItems: ChecklistItem[]; checklistTemplates: ChecklistTemplate[]; checklistAutoRules?: ChecklistAutoRule[]; equipmentTemplates: EquipmentTemplate[]; sops: Sop[]; incidents: Incident[]; notifications: Notification[]; chatMessages?: ChatMessage[]; chatGroups?: ChatGroup[]; timeAlarms: TimeAlarm[]; content: ContentProject[]; audit: AuditEntry[]; eventActivity?: EventActivity[]; categories?: { equipment: string[]; sops: string[]; incidents: string[]; checklists: string[]; events: string[]; productionRoles: string[] }; crewAssignmentsInitialized?: boolean };
+export type AppData = { profiles: Profile[]; events: MediaEvent[]; assignments: Assignment[]; assets: Asset[]; loans: EquipmentLoan[]; checklistItems: ChecklistItem[]; checklistTemplates: ChecklistTemplate[]; checklistAutoRules?: ChecklistAutoRule[]; equipmentTemplates: EquipmentTemplate[]; sops: Sop[]; incidents: Incident[]; notifications: Notification[]; chatMessages?: ChatMessage[]; chatGroups?: ChatGroup[]; calendarTasks?: CalendarTask[]; timeAlarms: TimeAlarm[]; content: ContentProject[]; audit: AuditEntry[]; eventActivity?: EventActivity[]; categories?: { equipment: string[]; sops: string[]; incidents: string[]; checklists: string[]; events: string[]; productionRoles: string[] }; crewAssignmentsInitialized?: boolean };
 
 export type SessionContext = { user: Profile; mode: "demo" | "supabase"; capabilities: string[] };

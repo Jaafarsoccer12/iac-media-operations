@@ -1,4 +1,3 @@
-export type ChecklistProgramPhase = "Pre-event" | "Quran" | "During recitation" | "Noha" | "After event";
 export const CHECKLIST_PROGRAM_PHASES: readonly ["Pre-event", "Quran", "During recitation", "Noha", "After event"];
-export function normalizeChecklistProgramPhase(value: unknown): ChecklistProgramPhase | undefined;
-export function orderChecklistProgramPhases(values: unknown): ChecklistProgramPhase[];
+export function normalizeChecklistProgramPhase(value: unknown, allowedPhases?: readonly string[]): string | undefined;
+export function orderChecklistProgramPhases(values: unknown): string[];

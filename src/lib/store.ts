@@ -31,6 +31,7 @@ function normalizeDemoData(raw: PersistedDemoData): AppData {
   data.equipmentTemplates = Array.isArray(data.equipmentTemplates) ? data.equipmentTemplates : [];
   data.chatMessages = Array.isArray(data.chatMessages) ? data.chatMessages : [];
   data.chatGroups = Array.isArray(data.chatGroups) ? data.chatGroups : [];
+  data.calendarTasks = Array.isArray(data.calendarTasks) ? data.calendarTasks : [];
   data.timeAlarms = Array.isArray(data.timeAlarms) ? data.timeAlarms : [];
   if (data.categories) data.categories.checklists = orderChecklistProgramPhases(data.categories.checklists);
   const seeded = createDemoData();
@@ -65,7 +66,7 @@ function normalizeDemoData(raw: PersistedDemoData): AppData {
   data.incidents = (data.incidents ?? []).filter((item) => item.id !== "incident-sample");
   for (const event of data.events ?? []) {
     event.leadId = remapId(event.leadId) ?? "";
-    event.programPhase = normalizeChecklistProgramPhase(event.programPhase) ?? data.categories?.checklists?.[0] ?? "Pre-event";
+    event.programPhase = normalizeChecklistProgramPhase(event.programPhase, data.categories?.checklists) ?? data.categories?.checklists?.[0] ?? "Pre-event";
     if (!["Happy", "Sad", "General"].includes(event.category)) event.category = "General";
   }
   for (const item of data.assignments ?? []) {
@@ -76,7 +77,7 @@ function normalizeDemoData(raw: PersistedDemoData): AppData {
     if (previousUserId === "demo-trainee" || item.id === "assignment-4") item.roleName = "Video Switcher Operator";
   }
   for (const template of data.checklistTemplates) {
-    template.category = normalizeChecklistProgramPhase(template.category) ?? data.categories?.checklists?.[0] ?? "Pre-event";
+    template.category = normalizeChecklistProgramPhase(template.category, data.categories?.checklists) ?? data.categories?.checklists?.[0] ?? "Pre-event";
     template.tasks = Array.isArray(template.tasks) ? template.tasks : [];
     template.tasks = template.tasks.filter((task) => task && typeof task.label === "string").map((task) => ({ ...task, id: task.id || randomBytes(8).toString("hex"), required: task.required !== false }));
   }
@@ -86,7 +87,7 @@ function normalizeDemoData(raw: PersistedDemoData): AppData {
   }
   for (const item of data.checklistItems ?? []) {
     const eventPhase = (data.events ?? []).find((event) => event.id === item.eventId)?.programPhase;
-    item.programPhase = normalizeChecklistProgramPhase(item.programPhase) ?? eventPhase ?? data.categories?.checklists?.[0] ?? "Pre-event";
+    item.programPhase = normalizeChecklistProgramPhase(item.programPhase, data.categories?.checklists) ?? eventPhase ?? data.categories?.checklists?.[0] ?? "Pre-event";
     const assignment = data.assignments?.find((row) => row.id === item.assignmentId);
     if (assignment) {
       item.userId = assignment.userId;
@@ -274,7 +275,7 @@ export async function authenticateDemoAccount(username: string, password: string
   return { id: profile.id, role: profile.role };
 }
 
-export async function createDemoTeamAccount(values: { fullName: string; username?: string; phoneNumber?: string; jobTitle?: string; accessRoles: AppRole[]; avatarUrl?: string }, actorId: string) {
+export async function createDemoTeamAccount(values: { fullName: string; username?: string; phoneNumber?: string; jobTitle?: string; certifications?: string[]; accessRoles: AppRole[]; avatarUrl?: string }, actorId: string) {
   const accessRoles = normalizeAccessRoles(values.accessRoles, "Videographer");
   const role = primaryAccessRole(accessRoles, "Videographer");
   const username = validateUsername(values.username || generatedUsername(values.fullName));
@@ -283,7 +284,7 @@ export async function createDemoTeamAccount(values: { fullName: string; username
   const id = `demo-${crypto.randomUUID()}`;
   const temporaryPassword = randomBytes(18).toString("base64url");
   await updateDemoStore((data) => {
-    data.profiles.push({ id, fullName: values.fullName, email: "", phoneNumber: values.phoneNumber ?? "", username, role, accessRoles, qualification: "Not started", jobTitle: values.jobTitle ?? "", active: true, avatarUrl: values.avatarUrl ?? "" });
+    data.profiles.push({ id, fullName: values.fullName, email: "", phoneNumber: values.phoneNumber ?? "", username, role, accessRoles, qualification: "Not started", certifications: values.certifications ?? [], jobTitle: values.jobTitle ?? "", active: true, avatarUrl: values.avatarUrl ?? "" });
     addAudit(data, actorId, "Created team account", "profile", id);
   });
   try {
@@ -296,7 +297,7 @@ export async function createDemoTeamAccount(values: { fullName: string; username
   return { id, username, temporaryPassword };
 }
 
-export async function updateDemoTeamAccount(values: { memberId: string; fullName: string; username: string; phoneNumber?: string; jobTitle?: string; accessRoles: AppRole[]; active: boolean; avatarUrl?: string }, actorId: string) {
+export async function updateDemoTeamAccount(values: { memberId: string; fullName: string; username: string; phoneNumber?: string; jobTitle?: string; certifications?: string[]; accessRoles: AppRole[]; active: boolean; avatarUrl?: string }, actorId: string) {
   const accessRoles = normalizeAccessRoles(values.accessRoles, "Videographer");
   const role = primaryAccessRole(accessRoles, "Videographer");
   const username = validateUsername(values.username);
@@ -316,6 +317,7 @@ export async function updateDemoTeamAccount(values: { memberId: string; fullName
     const profile = current.profiles.find((item) => item.id === values.memberId);
     if (!profile) throw new Error("That team member could not be found.");
     Object.assign(profile, { fullName: values.fullName, username, phoneNumber: values.phoneNumber ?? "", jobTitle: values.jobTitle ?? "", role, accessRoles, active: values.active, avatarUrl: values.avatarUrl ?? "" });
+    if (values.certifications !== undefined) profile.certifications = values.certifications;
     addAudit(current, actorId, "Updated team account", "profile", profile.id);
   });
   account.username = username;

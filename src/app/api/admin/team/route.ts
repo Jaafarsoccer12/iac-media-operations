@@ -16,10 +16,11 @@ const usernameSchema = z.string().trim().min(3).max(32).regex(/^[a-zA-Z0-9][a-zA
 const avatarSchema = z.string().trim().max(400_000).refine((value) => !value || /^https?:\/\/[^\s]+$/i.test(value) || /^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(value), "Choose a JPEG photo or use a secure image link.").default("");
 const accessRolesSchema = z.array(roleSchema).min(1).max(10);
 const phoneNumberSchema = z.string().trim().max(40).default("");
-const inviteSchema = z.object({ fullName: z.string().trim().min(1).max(120), email: z.email().trim().max(254), username: usernameSchema, phoneNumber: phoneNumberSchema, jobTitle: z.string().trim().max(240).default(""), avatarUrl: avatarSchema, accessRoles: accessRolesSchema });
-const demoInviteSchema = z.object({ fullName: z.string().trim().min(1).max(120), username: usernameSchema.optional(), phoneNumber: phoneNumberSchema, jobTitle: z.string().trim().max(240).default(""), avatarUrl: avatarSchema, accessRoles: accessRolesSchema });
-const updateSchema = z.object({ memberId: z.uuid(), fullName: z.string().trim().min(1).max(120), email: z.email().trim().max(254), username: usernameSchema, phoneNumber: phoneNumberSchema, jobTitle: z.string().trim().max(240).default(""), avatarUrl: avatarSchema, accessRoles: accessRolesSchema, active: z.boolean() });
-const demoUpdateSchema = z.object({ memberId: z.string().min(1), fullName: z.string().trim().min(1).max(120), username: usernameSchema, phoneNumber: phoneNumberSchema, jobTitle: z.string().trim().max(240).default(""), avatarUrl: avatarSchema, accessRoles: accessRolesSchema, active: z.boolean() });
+const certificationsSchema = z.preprocess((value) => Array.isArray(value) ? value : typeof value === "string" ? value.split(/[\n,;]/).map((entry) => entry.trim()).filter(Boolean) : [], z.array(z.string().trim().min(1).max(120)).max(30).default([]));
+const inviteSchema = z.object({ fullName: z.string().trim().min(1).max(120), email: z.email().trim().max(254), username: usernameSchema, phoneNumber: phoneNumberSchema, jobTitle: z.string().trim().max(240).default(""), certifications: certificationsSchema, avatarUrl: avatarSchema, accessRoles: accessRolesSchema });
+const demoInviteSchema = z.object({ fullName: z.string().trim().min(1).max(120), username: usernameSchema.optional(), phoneNumber: phoneNumberSchema, jobTitle: z.string().trim().max(240).default(""), certifications: certificationsSchema, avatarUrl: avatarSchema, accessRoles: accessRolesSchema });
+const updateSchema = z.object({ memberId: z.uuid(), fullName: z.string().trim().min(1).max(120), email: z.email().trim().max(254), username: usernameSchema, phoneNumber: phoneNumberSchema, jobTitle: z.string().trim().max(240).default(""), certifications: certificationsSchema, avatarUrl: avatarSchema, accessRoles: accessRolesSchema, active: z.boolean() });
+const demoUpdateSchema = z.object({ memberId: z.string().min(1), fullName: z.string().trim().min(1).max(120), username: usernameSchema, phoneNumber: phoneNumberSchema, jobTitle: z.string().trim().max(240).default(""), certifications: certificationsSchema, avatarUrl: avatarSchema, accessRoles: accessRolesSchema, active: z.boolean() });
 const resetSchema = z.object({ memberId: z.uuid() });
 const setPasswordSchema = z.object({ memberId: z.string().min(1), password: z.string().min(4).max(128), confirmPassword: z.string().min(4).max(128) }).refine((value) => value.password === value.confirmPassword, { message: "The passwords do not match.", path: ["confirmPassword"] });
 
@@ -38,7 +39,7 @@ async function writeAudit(actorId: string, action: string, memberId: string, met
 
 async function listMembers() {
   const admin = createSupabaseAdminClient();
-  const profilesResult = await admin.from("profiles").select("id,full_name,username,avatar_url,job_title,phone_number,role,access_roles,active,qualification_status,created_at").order("full_name");
+  const profilesResult = await admin.from("profiles").select("id,full_name,username,avatar_url,job_title,phone_number,role,access_roles,active,qualification_status,certifications,created_at").order("full_name");
   if (profilesResult.error) throw new Error("Team profiles could not be loaded. Apply the latest team account migration.");
 
   const authUsers: User[] = [];
@@ -63,6 +64,7 @@ async function listMembers() {
       accessRoles: (profile.access_roles as AppRole[] | null) ?? [profile.role as AppRole],
       active: profile.active,
       qualification: profile.qualification_status,
+      certifications: profile.certifications ?? [],
       createdAt: authUser?.created_at ?? profile.created_at,
       lastSignInAt: authUser?.last_sign_in_at ?? null,
     };
@@ -169,7 +171,7 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: alreadyRegistered ? "That email already has an account. Find it in the team list and update its access." : `The invitation could not be sent${error?.message ? `: ${error.message}` : ". Check the email address and Supabase email delivery settings."}` }, { status: alreadyRegistered ? 409 : 502 });
       }
       const primaryRole = primaryAccessRole(values.data.accessRoles, "Videographer");
-      const { error: profileError } = await admin.from("profiles").upsert({ id: data.user.id, full_name: values.data.fullName, username: values.data.username, avatar_url: values.data.avatarUrl, job_title: values.data.jobTitle, phone_number: values.data.phoneNumber, role: primaryRole, access_roles: values.data.accessRoles, active: true }, { onConflict: "id" });
+      const { error: profileError } = await admin.from("profiles").upsert({ id: data.user.id, full_name: values.data.fullName, username: values.data.username, avatar_url: values.data.avatarUrl, job_title: values.data.jobTitle, phone_number: values.data.phoneNumber, role: primaryRole, access_roles: values.data.accessRoles, certifications: values.data.certifications, active: true }, { onConflict: "id" });
       if (profileError) {
         try { await admin.auth.admin.deleteUser(data.user.id); } catch { /* Best-effort rollback if the profile could not be linked. */ }
         return NextResponse.json({ error: `The invitation was rolled back because the team profile could not be saved. Check that the latest team-account database migration is applied${profileError.message ? `: ${profileError.message}` : "."}` }, { status: 503 });
@@ -198,7 +200,7 @@ export async function POST(request: NextRequest) {
       const authAvatarUrl = values.data.avatarUrl.startsWith("data:") ? "" : values.data.avatarUrl;
       const { data: authResult, error: authError } = await admin.auth.admin.updateUserById(memberId, { email: values.data.email.trim().toLowerCase(), user_metadata: { full_name: values.data.fullName, username: values.data.username, job_title: values.data.jobTitle, avatar_url: authAvatarUrl } });
       if (authError || !authResult.user) return NextResponse.json({ error: "The sign-in email could not be updated. The person may need to confirm the new address." }, { status: 502 });
-      const { error: profileError } = await admin.from("profiles").update({ full_name: values.data.fullName, username: values.data.username, avatar_url: values.data.avatarUrl, job_title: values.data.jobTitle, phone_number: values.data.phoneNumber, role: nextRole, access_roles: values.data.accessRoles, active: values.data.active }).eq("id", memberId);
+      const { error: profileError } = await admin.from("profiles").update({ full_name: values.data.fullName, username: values.data.username, avatar_url: values.data.avatarUrl, job_title: values.data.jobTitle, phone_number: values.data.phoneNumber, role: nextRole, access_roles: values.data.accessRoles, certifications: values.data.certifications, active: values.data.active }).eq("id", memberId);
       if (profileError) throw new Error("The sign-in email was updated, but the team profile could not be saved. Apply the latest account migration.");
       await writeAudit(context.user.id, "Updated team account", memberId, { email: values.data.email.trim().toLowerCase(), access_roles: values.data.accessRoles, role: nextRole, active: values.data.active, job_title: values.data.jobTitle });
       return NextResponse.json({ ok: true });

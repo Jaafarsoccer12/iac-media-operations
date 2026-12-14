@@ -2227,3 +2227,69 @@ html[data-theme="dark"] .equipment-qr-content img { border-radius: 7px; }
 @media (prefers-reduced-motion: reduce) {
   .event-day-fullscreen-backdrop, .event-day-panel.is-expanded { animation: none !important; }
 }
+
+/* Keep the expanded event-day control within the desktop viewport. */
+.event-day-panel.is-expanded {
+  width: min(100%, 1600px);
+  height: calc(100dvh - 32px);
+  max-height: calc(100dvh - 32px);
+  grid-template-rows: auto minmax(0, 1fr);
+  align-content: stretch;
+  gap: 14px clamp(16px, 2vw, 28px);
+  overflow: hidden;
+  padding: clamp(16px, 2vw, 28px);
+  border-radius: 16px;
+}
+.event-day-expanded-head { padding-bottom: 10px; }
+.event-day-panel.is-expanded > .event-day-main,
+.event-day-panel.is-expanded > .event-day-side { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.event-day-panel.is-expanded > .event-day-main { padding-right: 5px; }
+.event-day-panel.is-expanded .event-day-kicker { min-height: 24px; }
+.event-day-panel.is-expanded .event-day-main h2 { margin-top: 9px; font-size: clamp(20px, 2vw, 32px); }
+.event-day-panel.is-expanded .event-day-actions { gap: 7px; margin-top: 12px; }
+.event-day-panel.is-expanded .event-day-actions .button { min-height: 34px; }
+.event-day-panel.is-expanded .event-day-phase-controls { gap: 7px; margin-top: 14px; padding-top: 11px; }
+.event-day-panel.is-expanded .event-day-side { grid-template-rows: minmax(0, 1fr) auto; gap: 12px; padding-left: clamp(14px, 1.6vw, 24px); }
+.event-day-panel.is-expanded .event-day-side-title { font-size: 10px; }
+.event-day-panel.is-expanded .event-day-person-checklists { gap: 6px; margin-top: 8px; }
+.event-day-panel.is-expanded .event-day-person-heading { min-height: 30px; gap: 6px; padding: 3px 7px; }
+.event-day-panel.is-expanded .event-day-person-avatar { width: 26px; min-width: 26px; max-width: 26px; height: 26px; min-height: 26px; flex-basis: 26px; }
+.event-day-panel.is-expanded .event-day-person-heading strong { font-size: 9px; }
+.event-day-panel.is-expanded .event-day-person-heading small { font-size: 7px; }
+.event-day-panel.is-expanded .event-day-person-task { padding: 3px 7px; }
+.event-day-panel.is-expanded .event-day-expanded-crew { gap: 5px; margin-top: 10px; padding-top: 8px; }
+.event-day-panel.is-expanded .event-day-crew-row { min-height: 34px; grid-template-columns: 26px minmax(0, 1fr) 112px; gap: 7px; padding: 2px 7px; }
+.event-day-panel.is-expanded .event-day-crew-avatar { width: 26px; min-width: 26px; max-width: 26px; height: 26px; min-height: 26px; flex-basis: 26px; }
+.event-day-panel.is-expanded .event-day-crew-row .status-pill { width: 112px; min-width: 112px; min-height: 17px; font-size: 7px; }
+.event-day-panel.is-expanded .event-day-alarm { padding-top: 10px; }
+.event-day-panel.is-expanded .event-day-alarm > strong { font-size: 15px; }
+.event-day-panel.is-live .event-day-kicker { color: #e3424b; }
+.event-day-panel.is-live .event-day-live-dot { background: #e3424b; box-shadow: 0 0 0 4px rgba(227,66,75,.14); animation: event-day-live-pulse 1.4s ease-in-out infinite; }
+@keyframes event-day-live-pulse { 50% { box-shadow: 0 0 0 7px rgba(227,66,75,.03); } }
+.calendar-day > button.calendar-task-chip { display: block; overflow: hidden; color: #765acb; border-color: rgba(118,90,203,.18); background: rgba(118,90,203,.07); text-overflow: ellipsis; white-space: nowrap; }
+.calendar-day > button.calendar-task-chip span { margin-right: 4px; }
+.calendar-day > button.calendar-task-more { color: var(--muted); background: transparent; }
+.calendar-day > button.calendar-day-add-task { display: inline-flex; width: fit-content; align-items: center; gap: 3px; color: #4968bd; background: transparent; }
+.calendar-day-task-list { display: grid; gap: 10px; }
+.calendar-task-card { padding: 11px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.calendar-task-card.is-complete { border-color: rgba(30,150,114,.35); }
+.calendar-task-card-main { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.calendar-task-card-main > div { display: grid; min-width: 0; gap: 4px; }
+.calendar-task-card-main strong { color: var(--ink); font-size: 12px; }
+.calendar-task-card-main small,.calendar-task-card > p { color: var(--muted); font-size: 10px; }
+.calendar-task-card > p { margin: 8px 0 0; white-space: pre-wrap; }
+.calendar-task-card-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; }
+.program-phase-editor { display: grid; gap: 8px; }
+.program-phase-editor-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; }
+.program-phase-editor-row > div { display: flex; gap: 4px; padding-bottom: 1px; }
+.program-phase-editor-row .icon-button { width: 32px; height: 36px; }
+.program-phase-editor-row .icon-button:disabled { opacity: .35; }
+@media (max-width: 820px) {
+  .event-day-panel.is-expanded { height: calc(100dvh - 20px); max-height: calc(100dvh - 20px); grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) minmax(0, 1fr); gap: 12px; overflow: auto; padding: 16px; }
+  .event-day-panel.is-expanded > .event-day-main,
+  .event-day-panel.is-expanded > .event-day-side { overflow: visible; }
+  .event-day-panel.is-expanded > .event-day-side { padding: 12px 0 0; border-top: 1px solid rgba(129,149,185,.2); border-left: 0; }
+}
+@media (max-width: 680px) {
+  .event-day-panel.is-expanded { height: 100dvh; max-height: 100dvh; grid-template-rows: auto auto auto; gap: 12px; padding: 18px 15px 28px; }
+}

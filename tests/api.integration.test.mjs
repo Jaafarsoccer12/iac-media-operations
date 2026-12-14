@@ -398,3 +398,72 @@ test("chat message authors can edit their own message and other crew cannot", as
   });
   assert.equal(denied.response.status, 403);
 });
+
+test("the administrator alone can delete any chat message, including after it is read", async () => {
+  const sent = await request("/api/chat", {
+    method: "POST",
+    cookie: cookies["demo-zayn"],
+    body: { conversationType: "all", body: "Temporary message for administrator deletion test." },
+  });
+  assert.equal(sent.response.status, 200, sent.json.error);
+  const messageId = sent.json.message.id;
+
+  const read = await request("/api/chat", { cookie: cookies["demo-admin"] });
+  assert.equal(read.response.status, 200, read.json.error);
+  assert.ok(read.json.messages.some((message) => message.id === messageId), "the administrator can read the message before deleting it");
+
+  const crewDelete = await request("/api/chat", { method: "DELETE", cookie: cookies["demo-zayn"], body: { messageId } });
+  assert.equal(crewDelete.response.status, 403);
+
+  const administratorDelete = await request("/api/chat", { method: "DELETE", cookie: cookies["demo-admin"], body: { messageId } });
+  assert.equal(administratorDelete.response.status, 200, administratorDelete.json.error);
+  assert.equal(administratorDelete.json.deletedMessageId, messageId);
+});
+
+test("calendar tasks stay separate from events and are assigned to one member or all crew", async () => {
+  const assigned = await action(cookies["demo-admin"], "create_calendar_task", {
+    date: dateIn(4), title: "Charge the PTZ battery", details: "Finish before setup.", assignedUserId: "demo-naqi",
+  });
+  assert.equal(assigned.response.status, 200, assigned.json.error);
+
+  const naqi = await request("/api/bootstrap", { cookie: cookies["demo-naqi"] });
+  assert.ok(naqi.json.data.calendarTasks.some((task) => task.id === assigned.json.id && task.assignedUserId === "demo-naqi"));
+  const zayn = await request("/api/bootstrap", { cookie: cookies["demo-zayn"] });
+  assert.ok(!zayn.json.data.calendarTasks.some((task) => task.id === assigned.json.id), "a specific assignment is hidden from other crew");
+
+  const denied = await action(cookies["demo-zayn"], "set_calendar_task_completion", { taskId: assigned.json.id, completed: true });
+  assert.equal(denied.response.status, 403);
+  const completed = await action(cookies["demo-naqi"], "set_calendar_task_completion", { taskId: assigned.json.id, completed: true });
+  assert.equal(completed.response.status, 200, completed.json.error);
+  const refreshed = await request("/api/bootstrap", { cookie: cookies["demo-naqi"] });
+  assert.ok(refreshed.json.data.calendarTasks.find((task) => task.id === assigned.json.id).completedUserIds.includes("demo-naqi"));
+
+  const allCrew = await action(cookies["demo-admin"], "create_calendar_task", { date: dateIn(4), title: "Reset the room", details: "Return gear to storage." });
+  assert.equal(allCrew.response.status, 200, allCrew.json.error);
+  const everyone = await request("/api/bootstrap", { cookie: cookies["demo-zayn"] });
+  assert.ok(everyone.json.data.calendarTasks.some((task) => task.id === allCrew.json.id && !task.assignedUserId));
+});
+
+test("program phase names and order can change without losing saved checklist records", async () => {
+  const originalData = await request("/api/bootstrap", { cookie: cookies["demo-admin"] });
+  const originalPhases = originalData.json.data.categories.checklists;
+  const event = originalData.json.data.events[0];
+  const checklist = await action(cookies["demo-admin"], "create_checklist_item", {
+    eventId: event.id, userId: "demo-naqi", label: "Temporary phase rename test item", required: true, programPhase: originalPhases[0],
+  });
+  assert.equal(checklist.response.status, 200, checklist.json.error);
+
+  const phases = ["Load-in", "Quran", "Recitation", "Noha", "Wrap-up"];
+  const crewDenied = await action(cookies["demo-naqi"], "save_program_phases", { oldPhases: originalPhases, phases });
+  assert.equal(crewDenied.response.status, 403);
+  const changed = await action(cookies["demo-admin"], "save_program_phases", { oldPhases: originalPhases, phases });
+  assert.equal(changed.response.status, 200, changed.json.error);
+
+  const after = await request("/api/bootstrap", { cookie: cookies["demo-admin"] });
+  assert.deepEqual(after.json.data.categories.checklists, phases);
+  assert.equal(after.json.data.events.find((item) => item.id === event.id).programPhase, phases[0]);
+  assert.equal(after.json.data.checklistItems.find((item) => item.id === checklist.json.id).programPhase, phases[0]);
+
+  const restored = await action(cookies["demo-admin"], "save_program_phases", { oldPhases: phases, phases: originalPhases });
+  assert.equal(restored.response.status, 200, restored.json.error);
+});
