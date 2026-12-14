@@ -7,15 +7,17 @@ import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { sendWebPush } from "@/lib/web-push";
 import { CHAT_REACTION_EMOJIS, groupChatReactions, toggleChatReaction } from "@/lib/chat-reactions";
 import { firstUnreadChatMessageId } from "@/lib/operations-visibility.mjs";
-import type { ChatAttachment, ChatMessage, ChatReactionEmoji, Profile } from "@/lib/types";
+import type { ChatAttachment, ChatGroup, ChatMessage, ChatReactionEmoji, Profile } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
 const conversationSchema = z.object({
-  conversationType: z.enum(["all", "direct"]).default("all"),
+  conversationType: z.enum(["all", "direct", "group"]).default("all"),
   recipientId: z.string().trim().max(100).optional(),
+  groupId: z.string().uuid().optional(),
 }).superRefine((value, context) => {
   if (value.conversationType === "direct" && !value.recipientId) context.addIssue({ code: "custom", path: ["recipientId"], message: "Choose a team member to chat with." });
+  if (value.conversationType === "group" && !value.groupId) context.addIssue({ code: "custom", path: ["groupId"], message: "Choose a group chat." });
 });
 
 const attachmentSchema = z.object({
@@ -29,28 +31,31 @@ const attachmentSchema = z.object({
 });
 
 const messageSchema = z.object({
-  conversationType: z.enum(["all", "direct"]),
+  conversationType: z.enum(["all", "direct", "group"]),
   recipientId: z.string().trim().max(100).optional(),
+  groupId: z.string().uuid().optional(),
   body: z.string().trim().max(2000).default(""),
   replyToId: z.string().uuid().optional(),
   attachments: z.array(attachmentSchema).max(8).default([]),
 }).superRefine((value, context) => {
   if (value.conversationType === "direct" && !value.recipientId) context.addIssue({ code: "custom", path: ["recipientId"], message: "Choose a team member to chat with." });
+  if (value.conversationType === "group" && !value.groupId) context.addIssue({ code: "custom", path: ["groupId"], message: "Choose a group chat." });
   if (!value.body && value.attachments.length === 0) context.addIssue({ code: "custom", path: ["body"], message: "Write a message or attach a file." });
 });
 const editMessageSchema = z.object({ messageId: z.string().uuid(), body: z.string().trim().min(1).max(2000) });
 const deleteMessageSchema = z.object({ messageId: z.string().uuid() });
 const reactionSchema = z.object({ action: z.literal("reaction"), messageId: z.string().uuid(), emoji: z.enum(CHAT_REACTION_EMOJIS) });
+const createGroupSchema = z.object({ action: z.literal("create_group"), name: z.string().trim().min(2).max(60), memberIds: z.array(z.string().trim().min(1).max(100)).min(2).max(30) });
 
 function visibleAttachment(attachment: ChatAttachment, demo: boolean): ChatAttachment {
   return demo ? attachment : { ...attachment, dataUrl: undefined, path: attachment.path };
 }
 
-function mapDbMessage(message: { id: string; conversation_type: "all" | "direct"; sender_id: string; recipient_id: string | null; body: string; created_at: string; edited_at?: string | null; mentions?: string[] | null; reply_to_id?: string | null; attachments?: ChatAttachment[] | null; reply?: { id: string; body: string; sender_id: string; attachments?: ChatAttachment[] | null } | { id: string; body: string; sender_id: string; attachments?: ChatAttachment[] | null }[] | null }, receipts: ChatMessage["receipts"] = [], reactions: ChatMessage["reactions"] = []): ChatMessage {
+function mapDbMessage(message: { id: string; conversation_type: "all" | "direct" | "group"; sender_id: string; recipient_id: string | null; group_id?: string | null; body: string; created_at: string; edited_at?: string | null; mentions?: string[] | null; reply_to_id?: string | null; attachments?: ChatAttachment[] | null; reply?: { id: string; body: string; sender_id: string; attachments?: ChatAttachment[] | null } | { id: string; body: string; sender_id: string; attachments?: ChatAttachment[] | null }[] | null }, receipts: ChatMessage["receipts"] = [], reactions: ChatMessage["reactions"] = []): ChatMessage {
   const reply = Array.isArray(message.reply) ? message.reply[0] : message.reply;
   return {
     id: message.id, conversationType: message.conversation_type, senderId: message.sender_id,
-    recipientId: message.recipient_id ?? undefined, body: message.body, createdAt: message.created_at,
+    recipientId: message.recipient_id ?? undefined, groupId: message.group_id ?? undefined, body: message.body, createdAt: message.created_at,
     editedAt: message.edited_at ?? undefined, mentions: message.mentions ?? [],
     replyToId: message.reply_to_id ?? undefined,
     attachments: (message.attachments ?? []).map((attachment) => visibleAttachment(attachment, false)),
@@ -81,6 +86,10 @@ function messageError(message: string, status = 400) {
   return NextResponse.json({ error: message }, { status });
 }
 
+function groupChatSchemaNotReady(error: { code?: string; message?: string } | null | undefined) {
+  return Boolean(error && (error.code === "42P01" || error.code === "PGRST205" || /crew_chat_groups?|crew_chat_group_members/i.test(error.message ?? "")));
+}
+
 export async function GET(request: Request) {
   const context = await getSessionContext();
   if (!context) return messageError("Sign in to use crew chat.", 401);
@@ -91,22 +100,42 @@ export async function GET(request: Request) {
       if (context.mode === "demo") {
         const data = await readDemoStore();
         const unread = (data.chatMessages ?? []).filter((message) => message.senderId !== context.user.id
-          && (message.conversationType === "all" || (message.conversationType === "direct" && message.recipientId === context.user.id))
+          && (message.conversationType === "all"
+            || (message.conversationType === "direct" && message.recipientId === context.user.id)
+            || (message.conversationType === "group" && (data.chatGroups ?? []).some((group) => group.id === message.groupId && group.memberIds.includes(context.user.id))))
           && !(message.receipts ?? []).some((receipt) => receipt.userId === context.user.id));
         const direct: Record<string, number> = {};
+        const groups: Record<string, number> = {};
         for (const message of unread) if (message.conversationType === "direct" && message.recipientId === context.user.id) direct[message.senderId] = (direct[message.senderId] ?? 0) + 1;
-        return NextResponse.json({ all: unread.filter((message) => message.conversationType === "all").length, direct });
+        for (const message of unread) if (message.conversationType === "group" && message.groupId) groups[message.groupId] = (groups[message.groupId] ?? 0) + 1;
+        return NextResponse.json({ all: unread.filter((message) => message.conversationType === "all").length, direct, groups });
       }
       const supabase = await createSupabaseServerClient();
       const { data, error } = await supabase.rpc("get_crew_chat_unread_counts");
       if (error) return messageError("Unread chat counts could not be loaded.", 503);
       const direct: Record<string, number> = {};
+      const groups: Record<string, number> = {};
       let all = 0;
       for (const item of data ?? []) {
         if (item.conversation_type === "all") all = Number(item.unread_count ?? 0);
         else if (item.other_user_id) direct[item.other_user_id] = Number(item.unread_count ?? 0);
       }
-      return NextResponse.json({ all, direct });
+      const memberships = await supabase.from("crew_chat_group_members").select("group_id").eq("user_id", context.user.id);
+      if (memberships.error && !groupChatSchemaNotReady(memberships.error)) return messageError("Group chat counts could not be loaded.", 503);
+      const groupIds = [...new Set((memberships.data ?? []).map((row) => row.group_id))];
+      if (groupIds.length) {
+        const { data: groupMessages, error: groupMessageError } = await supabase.from("crew_chat_messages").select("id,group_id")
+          .eq("conversation_type", "group").in("group_id", groupIds).neq("sender_id", context.user.id);
+        if (groupMessageError) return messageError("Group chat counts could not be loaded.", 503);
+        const groupMessageIds = (groupMessages ?? []).map((message) => message.id);
+        const readResult = groupMessageIds.length
+          ? await supabase.from("crew_chat_message_receipts").select("message_id").eq("user_id", context.user.id).in("message_id", groupMessageIds)
+          : { data: [], error: null };
+        if (readResult.error) return messageError("Group chat counts could not be loaded.", 503);
+        const readIds = new Set((readResult.data ?? []).map((row) => row.message_id));
+        for (const message of groupMessages ?? []) if (!readIds.has(message.id)) groups[message.group_id] = (groups[message.group_id] ?? 0) + 1;
+      }
+      return NextResponse.json({ all, direct, groups });
     }
     const sinceParam = params.get("since");
     const since = sinceParam ? new Date(sinceParam) : null;
@@ -115,7 +144,9 @@ export async function GET(request: Request) {
     if (context.mode === "demo") {
       const data = await readDemoStore();
       const count = (data.chatMessages ?? []).filter((message) => message.senderId !== context.user.id
-        && (message.conversationType === "all" || (message.conversationType === "direct" && message.recipientId === context.user.id))
+        && (message.conversationType === "all"
+          || (message.conversationType === "direct" && message.recipientId === context.user.id)
+          || (message.conversationType === "group" && (data.chatGroups ?? []).some((group) => group.id === message.groupId && group.memberIds.includes(context.user.id))))
         && Date.parse(message.createdAt) > since.getTime()).length;
       return NextResponse.json({ count });
     }
@@ -125,20 +156,30 @@ export async function GET(request: Request) {
       .or(`and(conversation_type.eq.all,sender_id.neq.${context.user.id}),and(conversation_type.eq.direct,recipient_id.eq.${context.user.id})`)
       .gt("created_at", since.toISOString());
     if (error) return messageError(error.message, 503);
-    return NextResponse.json({ count: count ?? 0 });
+    const memberships = await supabase.from("crew_chat_group_members").select("group_id").eq("user_id", context.user.id);
+    if (memberships.error && !groupChatSchemaNotReady(memberships.error)) return messageError("Group chat counts could not be loaded.", 503);
+    const groupIds = [...new Set((memberships.data ?? []).map((row) => row.group_id))];
+    const groupCountResult = groupIds.length
+      ? await supabase.from("crew_chat_messages").select("id", { count: "exact", head: true }).eq("conversation_type", "group").in("group_id", groupIds).neq("sender_id", context.user.id).gt("created_at", since.toISOString())
+      : { count: 0, error: null };
+    if (groupCountResult.error) return messageError("Group chat counts could not be loaded.", 503);
+    return NextResponse.json({ count: (count ?? 0) + (groupCountResult.count ?? 0) });
   }
 
-  const parsed = conversationSchema.safeParse({ conversationType: params.get("conversationType") ?? "all", recipientId: params.get("recipientId") ?? undefined });
+  const parsed = conversationSchema.safeParse({ conversationType: params.get("conversationType") ?? "all", recipientId: params.get("recipientId") ?? undefined, groupId: params.get("groupId") ?? undefined });
   if (!parsed.success) return messageError(parsed.error.issues.map((issue) => issue.message).join(" "));
-  const { conversationType, recipientId } = parsed.data;
+  const { conversationType, recipientId, groupId } = parsed.data;
 
   if (context.mode === "demo") {
     const membersAndMessages = await updateDemoStore((data) => {
       const members = data.profiles.filter((profile) => profile.active !== false && profile.id !== context.user.id).sort((a, b) => a.fullName.localeCompare(b.fullName)).map((profile) => ({ id: profile.id, fullName: profile.fullName, email: profile.email, phoneNumber: profile.phoneNumber, avatarUrl: profile.avatarUrl, role: profile.role, accessRoles: profile.accessRoles ?? [profile.role], jobTitle: profile.jobTitle }));
+      const groups: ChatGroup[] = (data.chatGroups ?? []).filter((group) => group.memberIds.includes(context.user.id)).map((group) => ({ ...group, memberIds: [...group.memberIds] }));
       const allMessages = data.chatMessages ?? [];
       const visible = allMessages.filter((message) => conversationType === "all"
         ? message.conversationType === "all"
-        : message.conversationType === "direct" && ((message.senderId === context.user.id && message.recipientId === recipientId) || (message.senderId === recipientId && message.recipientId === context.user.id)));
+        : conversationType === "direct"
+          ? message.conversationType === "direct" && ((message.senderId === context.user.id && message.recipientId === recipientId) || (message.senderId === recipientId && message.recipientId === context.user.id))
+          : message.conversationType === "group" && message.groupId === groupId && groups.some((group) => group.id === groupId));
       const visibleWindow = [...visible].sort((a, b) => a.createdAt.localeCompare(b.createdAt)).slice(-200);
       const firstUnreadMessageId = firstUnreadChatMessageId(visibleWindow, context.user.id);
       const readAt = new Date().toISOString();
@@ -156,25 +197,40 @@ export async function GET(request: Request) {
           return parent ? { id: parent.id, senderId: parent.senderId, body: parent.body, attachments: parent.attachments ?? [] } : undefined;
         })() : undefined,
       }));
-      return { members, messages, firstUnreadMessageId };
+      return { members, groups, messages, firstUnreadMessageId };
     });
-    const { members, messages, firstUnreadMessageId } = membersAndMessages;
-    return NextResponse.json({ members, messages, firstUnreadMessageId });
+    const { members, groups, messages, firstUnreadMessageId } = membersAndMessages;
+    return NextResponse.json({ members, groups, messages, firstUnreadMessageId });
   }
 
   if (conversationType === "direct" && !z.string().uuid().safeParse(recipientId).success) return messageError("Choose a valid team member.");
+  if (conversationType === "group" && !z.string().uuid().safeParse(groupId).success) return messageError("Choose a valid group chat.");
   const supabase = await createSupabaseServerClient();
-  const messageSelection = "id,conversation_type,sender_id,recipient_id,body,created_at,edited_at,mentions,reply_to_id,attachments";
-  const [memberResult, messageResult] = await Promise.all([
-    supabase.rpc("list_crew_profile_cards"),
-    (conversationType === "all"
-      ? supabase.from("crew_chat_messages").select(messageSelection).eq("conversation_type", "all")
-      : supabase.from("crew_chat_messages").select(messageSelection).eq("conversation_type", "direct").or(`and(sender_id.eq.${context.user.id},recipient_id.eq.${recipientId}),and(sender_id.eq.${recipientId},recipient_id.eq.${context.user.id})`))
-      .order("created_at", { ascending: false }).limit(200),
-  ]);
+  const memberResult = await supabase.rpc("list_crew_profile_cards");
   if (memberResult.error) return messageError(memberResult.error.message, 503);
-  if (messageResult.error) return messageError(messageResult.error.message, 503);
   const members = (memberResult.data ?? []).filter((profile: { id: string }) => profile.id !== context.user.id).map((profile: { id: string; full_name: string; email: string; phone_number: string | null; avatar_url: string | null; role: string; access_roles: string[] | null; job_title: string | null }) => ({ id: profile.id, fullName: profile.full_name, email: profile.email ?? "", phoneNumber: profile.phone_number ?? undefined, avatarUrl: profile.avatar_url ?? undefined, role: profile.role as Profile["role"], accessRoles: (profile.access_roles ?? [profile.role]) as Profile["accessRoles"], jobTitle: profile.job_title ?? undefined }));
+  const membershipResult = await supabase.from("crew_chat_group_members").select("group_id,user_id").eq("user_id", context.user.id);
+  if (membershipResult.error && !groupChatSchemaNotReady(membershipResult.error)) return messageError("Your group chats could not be loaded.", 503);
+  if (membershipResult.error && conversationType === "group") return messageError("Group chats are not configured yet. Apply the crew chat groups migration first.", 503);
+  const groupIds = [...new Set((membershipResult.data ?? []).map((row) => row.group_id))];
+  const groupRowsResult = groupIds.length
+    ? await supabase.from("crew_chat_groups").select("id,name,created_by,created_at").in("id", groupIds).order("created_at", { ascending: false })
+    : { data: [], error: null };
+  if (groupRowsResult.error) return messageError("Your group chats could not be loaded.", 503);
+  const allGroupMembersResult = groupIds.length
+    ? await supabase.from("crew_chat_group_members").select("group_id,user_id").in("group_id", groupIds)
+    : { data: [], error: null };
+  if (allGroupMembersResult.error) return messageError("Group participants could not be loaded.", 503);
+  const groups: ChatGroup[] = (groupRowsResult.data ?? []).map((group) => ({ id: group.id, name: group.name, createdBy: group.created_by, createdAt: group.created_at, memberIds: (allGroupMembersResult.data ?? []).filter((row) => row.group_id === group.id).map((row) => row.user_id) }));
+  if (conversationType === "group" && !groups.some((group) => group.id === groupId)) return messageError("That group chat is not available to your account.", 403);
+  const messageSelection = "id,conversation_type,sender_id,recipient_id,group_id,body,created_at,edited_at,mentions,reply_to_id,attachments";
+  const messageQuery = conversationType === "all"
+    ? supabase.from("crew_chat_messages").select(messageSelection).eq("conversation_type", "all")
+    : conversationType === "direct"
+      ? supabase.from("crew_chat_messages").select(messageSelection).eq("conversation_type", "direct").or(`and(sender_id.eq.${context.user.id},recipient_id.eq.${recipientId}),and(sender_id.eq.${recipientId},recipient_id.eq.${context.user.id})`)
+      : supabase.from("crew_chat_messages").select(messageSelection).eq("conversation_type", "group").eq("group_id", groupId);
+  const messageResult = await messageQuery.order("created_at", { ascending: false }).limit(200);
+  if (messageResult.error) return messageError(messageResult.error.message, 503);
   const dbMessages = (messageResult.data ?? []) as unknown as Parameters<typeof mapDbMessage>[0][];
   const replyParentIds = [...new Set(dbMessages.flatMap((message) => message.reply_to_id ? [message.reply_to_id] : []))];
   const replyParentResult = replyParentIds.length
@@ -189,7 +245,9 @@ export async function GET(request: Request) {
     if (ownReceiptResult.error) return messageError("Chat unread messages could not be checked.", 503);
     const alreadyReadIds = new Set((ownReceiptResult.data ?? []).map((receipt) => receipt.message_id));
     firstUnread = [...dbMessages].reverse().find((message) => message.sender_id !== context.user.id && !alreadyReadIds.has(message.id))?.id ?? null;
-    const { error: readError } = await supabase.rpc("mark_crew_chat_messages_read", { p_message_ids: incomingIds });
+    const readError = conversationType === "group"
+      ? (await supabase.from("crew_chat_message_receipts").upsert(incomingIds.map((message_id) => ({ message_id, user_id: context.user.id })), { onConflict: "message_id,user_id" })).error
+      : (await supabase.rpc("mark_crew_chat_messages_read", { p_message_ids: incomingIds })).error;
     if (readError) return messageError("Chat read receipts could not be saved.", 503);
   }
   const sentIds = dbMessages.filter((message) => message.sender_id === context.user.id).map((message) => message.id);
@@ -220,7 +278,7 @@ export async function GET(request: Request) {
     ...message,
     reply: message.reply_to_id ? replyParents.get(message.reply_to_id) ?? null : null,
   }, receiptMap.get(message.id) ?? [], reactionMap.get(message.id) ?? [])).reverse();
-  return NextResponse.json({ members, messages, firstUnreadMessageId: firstUnread });
+  return NextResponse.json({ members, groups, messages, firstUnreadMessageId: firstUnread });
 }
 
 export async function POST(request: Request) {
@@ -232,6 +290,34 @@ export async function POST(request: Request) {
   catch { return messageError("Enter a message to send."); }
   const action = typeof input === "object" && input !== null ? (input as Record<string, unknown>).action : undefined;
   if (action !== undefined) {
+    if (action === "create_group") {
+      const parsedGroup = createGroupSchema.safeParse(input);
+      if (!parsedGroup.success) return messageError(parsedGroup.error.issues.map((issue) => issue.message).join(" "));
+      const values = parsedGroup.data;
+      const memberIds = [...new Set(values.memberIds.filter((id) => id !== context.user.id))];
+      if (memberIds.length < 2) return messageError("Choose at least two crew members for a group.");
+      if (context.mode === "demo") {
+        try {
+          const group = await updateDemoStore((data) => {
+            const activeIds = new Set(data.profiles.filter((profile) => profile.active !== false).map((profile) => profile.id));
+            if (memberIds.some((id) => !activeIds.has(id))) throw new Error("Choose active crew members.");
+            data.chatGroups ??= [];
+            const created: ChatGroup = { id: crypto.randomUUID(), name: values.name, memberIds: [context.user.id, ...memberIds], createdBy: context.user.id, createdAt: new Date().toISOString() };
+            data.chatGroups.unshift(created);
+            for (const memberId of memberIds) data.notifications.push({ id: crypto.randomUUID(), userId: memberId, senderId: context.user.id, title: "Added to a crew chat group", detail: `${context.user.fullName} added you to ${created.name}.`, date: created.createdAt, read: false, href: "chat" });
+            return created;
+          });
+          return NextResponse.json({ group });
+        } catch (error) {
+          return messageError(error instanceof Error ? error.message : "The group could not be created.", 400);
+        }
+      }
+      if (memberIds.some((id) => !z.string().uuid().safeParse(id).success)) return messageError("Choose valid team member accounts.");
+      const supabase = await createSupabaseServerClient();
+      const { data: groupId, error } = await supabase.rpc("create_crew_chat_group", { p_name: values.name, p_member_ids: memberIds });
+      if (error || !groupId) return messageError(error?.message ?? "The group could not be created.", 403);
+      return NextResponse.json({ group: { id: groupId, name: values.name, memberIds: [context.user.id, ...memberIds], createdBy: context.user.id, createdAt: new Date().toISOString() } });
+    }
     if (action !== "reaction") return messageError("Choose a valid chat action.");
     const parsedReaction = reactionSchema.safeParse(input);
     if (!parsedReaction.success) return messageError(parsedReaction.error.issues.map((issue) => issue.message).join(" "));
@@ -240,7 +326,9 @@ export async function POST(request: Request) {
       try {
         const reactions = await updateDemoStore((data) => {
           const message = (data.chatMessages ?? []).find((item) => item.id === messageId);
-          if (!message || (message.conversationType === "direct" && message.senderId !== context.user.id && message.recipientId !== context.user.id)) {
+          if (!message
+            || (message.conversationType === "direct" && message.senderId !== context.user.id && message.recipientId !== context.user.id)
+            || (message.conversationType === "group" && !(data.chatGroups ?? []).some((group) => group.id === message.groupId && group.memberIds.includes(context.user.id)))) {
             throw new Error("That message is not available in this conversation.");
           }
           message.reactions = toggleChatReaction(message.reactions, context.user.id, emoji);
@@ -280,14 +368,19 @@ export async function POST(request: Request) {
       data.chatMessages ??= [];
       const recipient = values.conversationType === "direct" ? data.profiles.find((profile) => profile.id === values.recipientId && profile.active !== false) : undefined;
       if (values.conversationType === "direct" && (!recipient || recipient.id === context.user.id)) throw new Error("Choose another active team member.");
+      const group = values.conversationType === "group" ? (data.chatGroups ?? []).find((item) => item.id === values.groupId && item.memberIds.includes(context.user.id)) : undefined;
+      if (values.conversationType === "group" && !group) throw new Error("That group chat is not available to your account.");
       const visibleParent = values.replyToId ? data.chatMessages.find((message) => message.id === values.replyToId && (values.conversationType === "all"
         ? message.conversationType === "all"
-        : message.conversationType === "direct" && ((message.senderId === context.user.id && message.recipientId === recipient?.id) || (message.senderId === recipient?.id && message.recipientId === context.user.id)))) : undefined;
+        : values.conversationType === "direct"
+          ? message.conversationType === "direct" && ((message.senderId === context.user.id && message.recipientId === recipient?.id) || (message.senderId === recipient?.id && message.recipientId === context.user.id))
+          : message.conversationType === "group" && message.groupId === group?.id)) : undefined;
       if (values.replyToId && !visibleParent) throw new Error("You can only reply to a message from this conversation.");
       if (values.attachments.some((attachment) => !attachment.dataUrl)) throw new Error("Choose the file again to attach it in demo mode.");
       const availableMembers = data.profiles.filter((profile) => profile.active !== false).map((profile) => ({ id: profile.id, fullName: profile.fullName }));
-      const mentionedIds = matchMentionedMembers(values.body, availableMembers, values.conversationType === "direct" ? [recipient?.id ?? ""] : undefined).filter((id) => id !== context.user.id);
-      const message: ChatMessage = { id: crypto.randomUUID(), conversationType: values.conversationType, senderId: context.user.id, recipientId: recipient?.id, body: values.body, createdAt: new Date().toISOString(), replyToId: visibleParent?.id, mentions: mentionedIds, attachments: values.attachments };
+      const allowedIds = values.conversationType === "direct" ? [recipient?.id ?? ""] : values.conversationType === "group" ? group?.memberIds : undefined;
+      const mentionedIds = matchMentionedMembers(values.body, availableMembers, allowedIds).filter((id) => id !== context.user.id);
+      const message: ChatMessage = { id: crypto.randomUUID(), conversationType: values.conversationType, senderId: context.user.id, recipientId: recipient?.id, groupId: group?.id, body: values.body, createdAt: new Date().toISOString(), replyToId: visibleParent?.id, mentions: mentionedIds, attachments: values.attachments };
       data.chatMessages.push(message);
       for (const mentionedId of mentionedIds) data.notifications.push({ id: crypto.randomUUID(), userId: mentionedId, senderId: context.user.id, title: "You were mentioned in crew chat", detail: `${context.user.fullName} mentioned you in a message.`, date: message.createdAt, read: false, href: "chat" });
       return message;
@@ -297,6 +390,7 @@ export async function POST(request: Request) {
 
   const supabase = await createSupabaseServerClient();
   let recipientId: string | null = null;
+  let groupId: string | null = null;
   if (values.conversationType === "direct") {
     if (!z.string().uuid().safeParse(values.recipientId).success || values.recipientId === context.user.id) return messageError("Choose another active team member.");
     const { data: members, error } = await supabase.rpc("list_crew_chat_members");
@@ -304,13 +398,21 @@ export async function POST(request: Request) {
     if (!(members ?? []).some((member: { id: string }) => member.id === values.recipientId)) return messageError("Choose an active team member.", 403);
     recipientId = values.recipientId!;
   }
-  let replyParent: { id: string; conversation_type: "all" | "direct"; sender_id: string; recipient_id: string | null } | null = null;
+  if (values.conversationType === "group") {
+    if (!values.groupId || !z.string().uuid().safeParse(values.groupId).success) return messageError("Choose a valid group chat.");
+    const { data: membership, error } = await supabase.from("crew_chat_group_members").select("group_id").eq("group_id", values.groupId).eq("user_id", context.user.id).maybeSingle();
+    if (error || !membership) return messageError("That group chat is not available to your account.", 403);
+    groupId = values.groupId;
+  }
+  let replyParent: { id: string; conversation_type: "all" | "direct" | "group"; sender_id: string; recipient_id: string | null; group_id: string | null } | null = null;
   if (values.replyToId) {
-    const { data: parent, error: parentError } = await supabase.from("crew_chat_messages").select("id,conversation_type,sender_id,recipient_id").eq("id", values.replyToId).maybeSingle();
+    const { data: parent, error: parentError } = await supabase.from("crew_chat_messages").select("id,conversation_type,sender_id,recipient_id,group_id").eq("id", values.replyToId).maybeSingle();
     if (parentError || !parent) return messageError("That reply target is not visible in this conversation.", 403);
     const sameConversation = values.conversationType === "all"
       ? parent.conversation_type === "all"
-      : parent.conversation_type === "direct" && ((parent.sender_id === context.user.id && parent.recipient_id === recipientId) || (parent.sender_id === recipientId && parent.recipient_id === context.user.id));
+      : values.conversationType === "direct"
+        ? parent.conversation_type === "direct" && ((parent.sender_id === context.user.id && parent.recipient_id === recipientId) || (parent.sender_id === recipientId && parent.recipient_id === context.user.id))
+        : parent.conversation_type === "group" && parent.group_id === groupId;
     if (!sameConversation) return messageError("You can only reply to a message from this conversation.", 403);
     replyParent = parent;
   }
@@ -320,9 +422,13 @@ export async function POST(request: Request) {
   const { data: activeMembers, error: activeMembersError } = await supabase.rpc("list_crew_chat_members");
   if (activeMembersError) return messageError("Team mentions could not be checked.", 503);
   const normalizedMembers = (activeMembers ?? []).map((member: { id: string; full_name: string }) => ({ id: member.id, fullName: member.full_name }));
-  const allowedMentionIds = values.conversationType === "direct" ? [recipientId ?? ""] : undefined;
+  const groupMemberResult = values.conversationType === "group"
+    ? await supabase.from("crew_chat_group_members").select("user_id").eq("group_id", groupId)
+    : { data: [], error: null };
+  if (groupMemberResult.error) return messageError("Group mentions could not be checked.", 503);
+  const allowedMentionIds = values.conversationType === "direct" ? [recipientId ?? ""] : values.conversationType === "group" ? (groupMemberResult.data ?? []).map((row) => row.user_id) : undefined;
   const mentionedIds = matchMentionedMembers(values.body, normalizedMembers, allowedMentionIds).filter((id) => id !== context.user.id);
-  const { data: inserted, error } = await supabase.from("crew_chat_messages").insert({ conversation_type: values.conversationType, sender_id: context.user.id, recipient_id: recipientId, body: values.body, reply_to_id: replyParent?.id ?? null, attachments, mentions: mentionedIds }).select("id,conversation_type,sender_id,recipient_id,body,created_at,edited_at,mentions,reply_to_id,attachments").single();
+  const { data: inserted, error } = await supabase.from("crew_chat_messages").insert({ conversation_type: values.conversationType, sender_id: context.user.id, recipient_id: recipientId, group_id: groupId, body: values.body, reply_to_id: replyParent?.id ?? null, attachments, mentions: mentionedIds }).select("id,conversation_type,sender_id,recipient_id,group_id,body,created_at,edited_at,mentions,reply_to_id,attachments").single();
   if (error) return messageError(error.message, 503);
   const message: ChatMessage = mapDbMessage(inserted as Parameters<typeof mapDbMessage>[0]);
   if (mentionedIds.length) {
@@ -353,7 +459,9 @@ export async function PATCH(request: Request) {
         const previousMentions = new Set(message.mentions ?? []);
         message.body = parsed.data.body;
         message.editedAt = new Date().toISOString();
-        const mentionedIds = matchMentionedMembers(message.body, data.profiles.filter((profile) => profile.active !== false).map((profile) => ({ id: profile.id, fullName: profile.fullName })), message.conversationType === "direct" ? [message.recipientId ?? ""] : undefined).filter((id) => id !== context.user.id);
+        const groupMemberIds = message.conversationType === "group" ? (data.chatGroups ?? []).find((group) => group.id === message.groupId && group.memberIds.includes(context.user.id))?.memberIds : undefined;
+        const allowedMentionIds = message.conversationType === "direct" ? [message.recipientId ?? ""] : groupMemberIds;
+        const mentionedIds = matchMentionedMembers(message.body, data.profiles.filter((profile) => profile.active !== false).map((profile) => ({ id: profile.id, fullName: profile.fullName })), allowedMentionIds).filter((id) => id !== context.user.id);
         message.mentions = mentionedIds;
         for (const mentionedId of mentionedIds.filter((id) => !previousMentions.has(id))) data.notifications.push({ id: crypto.randomUUID(), userId: mentionedId, senderId: context.user.id, title: "You were mentioned in crew chat", detail: `${context.user.fullName} mentioned you in a message.`, date: message.editedAt, read: false, href: "chat" });
         return message;
@@ -364,14 +472,19 @@ export async function PATCH(request: Request) {
     return NextResponse.json({ message: updated });
   }
   const supabase = await createSupabaseServerClient();
-  const { data: existing, error: existingError } = await supabase.from("crew_chat_messages").select("id,conversation_type,sender_id,recipient_id,mentions").eq("id", parsed.data.messageId).eq("sender_id", context.user.id).maybeSingle();
+  const { data: existing, error: existingError } = await supabase.from("crew_chat_messages").select("id,conversation_type,sender_id,recipient_id,group_id,mentions").eq("id", parsed.data.messageId).eq("sender_id", context.user.id).maybeSingle();
   if (existingError) return messageError("This message could not be checked for editing.", 503);
   if (!existing) return messageError("You can only edit your own messages.", 403);
   const { data: activeMembers, error: activeMembersError } = await supabase.rpc("list_crew_chat_members");
   if (activeMembersError) return messageError("Team mentions could not be checked.", 503);
   const normalizedMembers = (activeMembers ?? []).map((member: { id: string; full_name: string }) => ({ id: member.id, fullName: member.full_name }));
-  const mentionedIds = matchMentionedMembers(parsed.data.body, normalizedMembers, existing.conversation_type === "direct" ? [existing.recipient_id ?? ""] : undefined).filter((id) => id !== context.user.id);
-  const { data: row, error } = await supabase.from("crew_chat_messages").update({ body: parsed.data.body, edited_at: new Date().toISOString(), mentions: mentionedIds }).eq("id", parsed.data.messageId).eq("sender_id", context.user.id).select("id,conversation_type,sender_id,recipient_id,body,created_at,edited_at,mentions,reply_to_id,attachments").maybeSingle();
+  const groupMemberResult = existing.conversation_type === "group"
+    ? await supabase.from("crew_chat_group_members").select("user_id").eq("group_id", existing.group_id)
+    : { data: [], error: null };
+  if (groupMemberResult.error) return messageError("Group mentions could not be checked.", 503);
+  const allowedMentionIds = existing.conversation_type === "direct" ? [existing.recipient_id ?? ""] : existing.conversation_type === "group" ? (groupMemberResult.data ?? []).map((row) => row.user_id) : undefined;
+  const mentionedIds = matchMentionedMembers(parsed.data.body, normalizedMembers, allowedMentionIds).filter((id) => id !== context.user.id);
+  const { data: row, error } = await supabase.from("crew_chat_messages").update({ body: parsed.data.body, edited_at: new Date().toISOString(), mentions: mentionedIds }).eq("id", parsed.data.messageId).eq("sender_id", context.user.id).select("id,conversation_type,sender_id,recipient_id,group_id,body,created_at,edited_at,mentions,reply_to_id,attachments").maybeSingle();
   if (error) return messageError("This message could not be edited.", 503);
   if (!row) return messageError("You can only edit your own messages.", 403);
   const newMentionIds = mentionedIds.filter((id) => !(existing.mentions ?? []).includes(id));

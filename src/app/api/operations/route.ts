@@ -4,11 +4,12 @@ import { getSessionContext } from "@/lib/auth";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { addAudit, updateDemoStore } from "@/lib/store";
 import { can, canIssueEquipment } from "@/lib/policy.mjs";
-import type { AppData, AppRole, ChecklistItem, ChecklistTemplate, ChecklistTemplateTask, EquipmentLoan, EquipmentTemplate, EquipmentTemplateItem, Incident, MediaEvent } from "@/lib/types";
+import type { AppData, AppRole, ChecklistAutoRule, ChecklistItem, ChecklistTemplate, ChecklistTemplateTask, EquipmentLoan, EquipmentTemplate, EquipmentTemplateItem, Incident, MediaEvent } from "@/lib/types";
 import { hasAccessRole, hasManagerAccess } from "@/lib/roles";
 import { syncNewEquipmentToSheet } from "@/lib/google-sheets-equipment";
 import { hasChecklistTemplateNameConflict } from "@/lib/checklist-templates.mjs";
 import { CHECKLIST_PROGRAM_PHASES, normalizeChecklistProgramPhase, orderChecklistProgramPhases } from "@/lib/checklist-phases.mjs";
+import { sopBlockPlainText } from "@/lib/sop-content";
 
 const actionSchema = z.object({ action: z.string(), payload: z.record(z.string(), z.unknown()).default({}) });
 const optionalEventTimeSchema = z.string().regex(/^(?:\d{2}:\d{2}(?::\d{2})?)?$/).transform((value) => value ? value.slice(0, 5) : "").default("");
@@ -28,6 +29,9 @@ const checklistTemplateTaskSchema = z.object({ id: z.string().min(1).max(80).opt
 const checklistTemplateSchema = z.object({ name: z.string().trim().min(2).max(120), category: z.enum(CHECKLIST_PROGRAM_PHASES).default("Pre-event"), tasks: z.array(checklistTemplateTaskSchema).min(1).max(60) });
 const checklistTemplateUpdateSchema = checklistTemplateSchema.extend({ templateId: z.string().min(1) });
 const checklistTemplateIdSchema = z.object({ templateId: z.string().min(1) });
+const checklistAutoRuleSchema = z.object({ templateId: z.string().min(1), enabled: z.boolean(), recipientMode: z.enum(["all_event_crew", "selected_members"]), userIds: z.array(z.string().min(1)).max(100).default([]) }).superRefine((values, context) => {
+  if (values.enabled && values.recipientMode === "selected_members" && values.userIds.length === 0) context.addIssue({ code: "custom", path: ["userIds"], message: "Select at least one team member." });
+});
 const quickAssignChecklistSchema = z.object({ templateId: z.string().min(1), eventId: z.string().min(1), userId: z.string().min(1), tasks: z.array(checklistTemplateTaskSchema).min(1).max(60) });
 const deleteEventSchema = z.object({ eventId: z.string().min(1) });
 const assetSchema = z.object({ assetCode: z.string().trim().min(3).max(40), name: z.string().trim().min(2).max(120), category: z.string().min(1), location: z.string().max(120).default(""), manufacturer: z.string().max(100).default(""), model: z.string().max(100).default(""), serial: z.string().max(100).default(""), quantity: z.coerce.number().int().min(1).max(10000).default(1), condition: z.enum(["Good", "Needs service", "Damaged"]).default("Good"), notes: z.string().max(1000).default("") });
@@ -64,11 +68,15 @@ const timeAlarmSchema = z.object({
 });
 const timeAlarmIdSchema = z.object({ alarmId: z.string().min(1) });
 const sopAudienceSchema = z.object({ sopId: z.string().min(1), assignedUserIds: z.array(z.string().min(1)).max(100), availableToAll: z.boolean() });
+const sopRunSchema = z.object({ text: z.string(), bold: z.boolean().optional(), italic: z.boolean().optional(), underline: z.boolean().optional(), color: z.string().regex(/^#[0-9a-f]{6}$/i).optional(), highlight: z.string().regex(/^#[0-9a-f]{6}$/i).optional(), fontSize: z.number().int().min(10).max(48).optional() });
+const sopCellSchema = z.object({ text: z.string(), runs: z.array(sopRunSchema).optional() });
 const sopContentBlockSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.enum(["title", "heading", "subheading", "body"]), text: z.string().trim().min(1).max(4000), fontSize: z.number().int().min(10).max(48).default(16), runs: z.array(z.object({ text: z.string().max(4000), bold: z.boolean().optional(), italic: z.boolean().optional(), underline: z.boolean().optional() })).max(500).optional() }),
+  z.object({ kind: z.enum(["title", "heading", "subheading", "body"]), text: z.string().trim().min(1), fontSize: z.number().int().min(10).max(48).default(16), runs: z.array(sopRunSchema).optional(), alignment: z.enum(["left", "center", "right", "justify"]).optional(), indent: z.number().int().min(0).max(8).optional(), listType: z.enum(["bullet", "numbered", "checklist"]).optional(), listLevel: z.number().int().min(0).max(5).optional() }),
+  z.object({ kind: z.literal("table"), rows: z.array(z.object({ cells: z.array(sopCellSchema).min(1).max(12), header: z.boolean().optional() })).min(1).max(50) }),
+  z.object({ kind: z.literal("divider") }),
   z.object({ kind: z.literal("image"), path: z.string().max(500).optional(), dataUrl: z.string().startsWith("data:image/").max(3_000_000).optional(), alt: z.string().max(240).default("") }).refine((value) => Boolean(value.path) !== Boolean(value.dataUrl), "Each SOP image needs one uploaded photo."),
 ]);
-const richSopSchema = z.object({ sopId: z.string().uuid().optional(), title: z.string().trim().min(3).max(120), category: z.string().trim().min(1).max(80), purpose: z.string().trim().max(2000).default(""), content: z.array(sopContentBlockSchema).min(1).max(200), assignedUserIds: z.array(z.string().min(1)).max(100).default([]), availableToAll: z.boolean().default(true) });
+const richSopSchema = z.object({ sopId: z.string().uuid().optional(), title: z.string().trim().min(3).max(120), category: z.string().trim().min(1).max(80), purpose: z.string().trim().default(""), content: z.array(sopContentBlockSchema).min(1), assignedUserIds: z.array(z.string().min(1)).max(100).default([]), availableToAll: z.boolean().default(true) });
 const defaultCategories: NonNullable<AppData["categories"]> = { equipment: ["Camera", "Audio", "Wiring", "Video", "Lighting", "Other"], sops: ["Production", "Audio", "Video", "Livestream & recording", "Equipment", "Operations", "Safety"], incidents: ["Equipment damage", "Audio issue", "Video issue", "Stream interruption", "Recording issue", "Network", "Other"], checklists: [...CHECKLIST_PROGRAM_PHASES], events: ["Happy", "Sad", "General"], productionRoles: ["Camera Operator", "PTZ Camera Operator", "Video Operator", "Audio Operator", "Equipment Manager", "Photography", "Video Switcher Operator", "Videography", "Director"] };
 const categoryDataKey = { equipment: "equipment", sops: "sops", incidents: "incidents", checklists: "checklists", events: "events", production_roles: "productionRoles" } as const;
 function checklistPhases(data: AppData) { return orderChecklistProgramPhases(data.categories?.checklists); }
@@ -204,6 +212,36 @@ function updateEventCrew(data: AppData, event: MediaEvent, memberIds: string[], 
     logRunningProgramActivity(data, actorId, "crew assignment", `Removed ${person?.fullName ?? "team member"} from the crew`, event.id);
     if (assignment.userId !== actorId) addNotification(data, assignment.userId, "Event assignment updated", `You are no longer assigned to ${event.title}.`, "events", actorId);
   }
+  applyAutoChecklistsForEvent(data, event.id, actorId);
+}
+
+function applyAutoChecklistsForEvent(data: AppData, eventId: string, actorId?: string) {
+  const event = data.events.find((item) => item.id === eventId);
+  if (!event || ["Completed", "Cancelled"].includes(event.status)) return;
+  for (const rule of data.checklistAutoRules ?? []) {
+    if (!rule.enabled) continue;
+    const template = data.checklistTemplates.find((item) => item.id === rule.templateId);
+    if (!template) continue;
+    for (const assignment of data.assignments.filter((item) => item.eventId === eventId)) {
+      if (rule.recipientMode === "selected_members" && !rule.userIds.includes(assignment.userId)) continue;
+      if (data.checklistItems.some((item) => item.eventId === eventId && item.userId === assignment.userId && item.sourceTemplateId === template.id)) continue;
+      const tasks = template.tasks.map((task): ChecklistItem => ({
+        id: id(), eventId, assignmentId: assignment.id, userId: assignment.userId, label: task.label,
+        required: task.required, status: "Outstanding", programPhase: template.category ?? "Pre-event", sourceTemplateId: template.id,
+      }));
+      data.checklistItems.push(...tasks);
+      if (assignment.userId !== actorId) {
+        addNotification(data, assignment.userId, "Checklist assigned automatically", `${event.title} · ${template.name} · ${template.category ?? "Pre-event"}`, "checklists", actorId);
+      }
+    }
+  }
+}
+
+function saveDemoChecklistAutoRule(data: AppData, rule: ChecklistAutoRule, actorId: string) {
+  data.checklistAutoRules ??= [];
+  data.checklistAutoRules = data.checklistAutoRules.filter((item) => item.templateId !== rule.templateId);
+  if (rule.enabled) data.checklistAutoRules.push(rule);
+  for (const event of data.events.filter((item) => !["Completed", "Cancelled"].includes(item.status))) applyAutoChecklistsForEvent(data, event.id, actorId);
 }
 
 function normalizeTemplateTasks(tasks: Array<z.infer<typeof checklistTemplateTaskSchema>>): ChecklistTemplateTask[] {
@@ -521,6 +559,17 @@ async function runDemo(action: string, payload: Record<string, unknown>, user: {
         audit(data, user.id, "Updated checklist template", "checklist_template", template.id);
         return { ok: true };
       }
+      case "set_checklist_template_auto_rule": {
+        requireCapability(user.accessRoles ?? user.role, "manage_checklists");
+        const values = record(checklistAutoRuleSchema, p);
+        if (!data.checklistTemplates.some((item) => item.id === values.templateId)) throw new AppError("Checklist template not found.", 404);
+        const activeIds = new Set(data.profiles.filter((profile) => profile.active !== false).map((profile) => profile.id));
+        if (values.userIds.some((userId) => !activeIds.has(userId))) throw new AppError("Choose active team members for automatic checklists.");
+        const rule: ChecklistAutoRule = { templateId: values.templateId, enabled: values.enabled, recipientMode: values.recipientMode, userIds: values.recipientMode === "selected_members" ? [...new Set(values.userIds)] : [] };
+        saveDemoChecklistAutoRule(data, rule, user.id);
+        audit(data, user.id, values.enabled ? "Configured automatic checklist assignment" : "Disabled automatic checklist assignment", "checklist_template", values.templateId);
+        return { ok: true };
+      }
       case "duplicate_checklist_template": {
         requireCapability(user.accessRoles ?? user.role, "manage_checklists");
         const { templateId } = record(checklistTemplateIdSchema, p);
@@ -538,6 +587,7 @@ async function runDemo(action: string, payload: Record<string, unknown>, user: {
         const index = data.checklistTemplates.findIndex((item) => item.id === templateId);
         if (index < 0) throw new AppError("Checklist template not found.", 404);
         const [template] = data.checklistTemplates.splice(index, 1);
+        data.checklistAutoRules = (data.checklistAutoRules ?? []).filter((rule) => rule.templateId !== template.id);
         audit(data, user.id, "Deleted checklist template", "checklist_template", template.id);
         return { ok: true };
       }
@@ -552,7 +602,7 @@ async function runDemo(action: string, payload: Record<string, unknown>, user: {
         const tasks = normalizeTemplateTasks(values.tasks);
         const phases = checklistPhases(data);
         const programPhase = normalizeChecklistProgramPhase(template.category) ?? normalizeChecklistProgramPhase(event.programPhase) ?? phases[0];
-        const created = tasks.map((task): ChecklistItem => ({ id: id(), eventId: event.id, assignmentId: assignment?.id, userId: person.id, label: task.label, required: task.required, status: "Outstanding", programPhase }));
+        const created = tasks.map((task): ChecklistItem => ({ id: id(), eventId: event.id, assignmentId: assignment?.id, userId: person.id, label: task.label, required: task.required, status: "Outstanding", programPhase, sourceTemplateId: template.id }));
         data.checklistItems.push(...created);
         notify(data, person.id, "Checklist assigned", `${event.title} · ${template.name} · ${created.length} task${created.length === 1 ? "" : "s"}`, "checklists");
         audit(data, user.id, `Assigned checklist template ${template.name}`, "checklist_template_assignment", event.id);
@@ -854,17 +904,17 @@ async function runDemo(action: string, payload: Record<string, unknown>, user: {
         const existing = values.sopId ? data.sops.find((item) => item.id === values.sopId) : undefined;
         if (values.sopId && !existing) throw new AppError("SOP not found.", 404);
         if (values.content.some((block) => block.kind === "image" && !block.dataUrl)) throw new AppError("In demo mode, choose the image again before saving.");
-        const textBlocks = values.content.filter((block) => block.kind !== "image");
+        const textBlocks = values.content.map(sopBlockPlainText).filter((text) => text.trim());
         if (!textBlocks.length) throw new AppError("Add at least one text instruction.");
         if (existing) {
           existing.title = values.title; existing.category = values.category; existing.summary = values.purpose;
           existing.contentBlocks = values.content as AppData["sops"][number]["contentBlocks"];
           existing.assignedUserIds = values.assignedUserIds; existing.availableToAll = values.availableToAll;
-          existing.steps = textBlocks.map((block) => block.text); existing.status = "Draft"; existing.reviewRequired = true; existing.version += 1; existing.updatedAt = now();
+          existing.steps = textBlocks; existing.status = "Draft"; existing.reviewRequired = true; existing.version += 1; existing.updatedAt = now();
           audit(data, user.id, "Edited SOP draft", "sop", existing.id);
           return { ok: true, id: existing.id };
         }
-        const sop = { id: id(), title: values.title, category: values.category, status: "Draft" as const, version: 1, summary: values.purpose, steps: textBlocks.map((block) => block.text), contentBlocks: values.content as AppData["sops"][number]["contentBlocks"], reviewRequired: true, updatedAt: now(), assignedUserIds: values.assignedUserIds, availableToAll: values.availableToAll };
+        const sop = { id: id(), title: values.title, category: values.category, status: "Draft" as const, version: 1, summary: values.purpose, steps: textBlocks, contentBlocks: values.content as AppData["sops"][number]["contentBlocks"], reviewRequired: true, updatedAt: now(), assignedUserIds: values.assignedUserIds, availableToAll: values.availableToAll };
         data.sops.unshift(sop); audit(data, user.id, "Created SOP draft", "sop", sop.id); return { ok: true, id: sop.id };
       }
       case "delete_sop": {
@@ -1108,6 +1158,20 @@ async function runSupabase(action: string, payload: Record<string, unknown>, use
       const { error: categoryError } = await supabase.from("checklist_templates").update({ category: values.category }).eq("id", values.templateId);
       fail(categoryError); return { ok: true };
     }
+    case "set_checklist_template_auto_rule": {
+      requireCapability(user.accessRoles ?? user.role, "manage_checklists");
+      const values = record(checklistAutoRuleSchema, p);
+      const { error } = await supabase.rpc("admin_set_checklist_template_auto_rule", {
+        p_template_id: values.templateId,
+        p_enabled: values.enabled,
+        p_recipient_mode: values.recipientMode,
+        p_user_ids: values.recipientMode === "selected_members" ? [...new Set(values.userIds)] : [],
+      });
+      if (error && /admin_set_checklist_template_auto_rule|function.*does not exist|schema cache/i.test(error.message)) {
+        throw new AppError("Automatic checklist assignment needs the latest checklist automation database migration.", 503);
+      }
+      fail(error); return { ok: true };
+    }
     case "duplicate_checklist_template": {
       requireCapability(user.accessRoles ?? user.role, "manage_checklists");
       const { templateId } = record(checklistTemplateIdSchema, p);
@@ -1300,7 +1364,7 @@ async function runSupabase(action: string, payload: Record<string, unknown>, use
         fail(currentSopError);
         if (!currentSop || otherOwnerPaths.some((path) => !(currentSop.photos ?? []).includes(path))) throw new AppError("SOP images must be uploaded by your account or already belong to this SOP.", 403);
       }
-      if (!values.content.some((block) => block.kind !== "image")) throw new AppError("Add at least one text instruction.");
+      if (!values.content.some((block) => sopBlockPlainText(block).trim())) throw new AppError("Add at least one text instruction.");
       const { data, error } = await supabase.rpc("save_rich_sop_draft", { p_sop_id: values.sopId ?? null, p_title: values.title, p_category: values.category, p_purpose: values.purpose, p_content: values.content });
       fail(error);
       const { error: audienceError } = await supabase.from("sops").update({ assigned_user_ids: values.assignedUserIds, available_to_all: values.availableToAll }).eq("id", data);

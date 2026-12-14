@@ -6,6 +6,7 @@ import type { AppData, AppRole, EquipmentTemplateItem } from "@/lib/types";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { hasAccessRole, hasManagerAccess, normalizeAccessRoles, primaryAccessRole } from "@/lib/roles";
 import { normalizeChecklistProgramPhase, orderChecklistProgramPhases } from "@/lib/checklist-phases.mjs";
+import { normalizeSopContentBlock } from "@/lib/sop-content";
 
 export const dynamic = "force-dynamic";type DbProfile = { id: string; full_name: string; email: string; phone_number: string | null; username: string | null; avatar_url: string | null; role: AppRole; access_roles: AppRole[] | null; qualification_status?: string; job_title: string | null; active: boolean };
 type DbAttendanceCrew = Pick<DbProfile, "id" | "role" | "job_title"> & { full_name: string };
@@ -50,6 +51,7 @@ function filterDemoData(data: AppData, userId: string, roles: AppRole[]): AppDat
     checklistItems: ownChecklists,
     timeAlarms: data.timeAlarms.filter((alarm) => alarm.userId === userId),
     checklistTemplates: director ? data.checklistTemplates : [],
+    checklistAutoRules: [],
     equipmentTemplates: equipmentManager ? data.equipmentTemplates : [],
     sops: director ? data.sops : data.sops.filter((item) => item.status === "Published"),
     incidents: data.incidents.filter((item) => administrator || director || item.reportedBy === userId),
@@ -79,7 +81,7 @@ export async function GET() {
   try {
     const supabase = await createSupabaseServerClient();
     const canManageEquipment = hasManagerAccess(context.user.accessRoles, context.user.role) || hasAccessRole(context.user.accessRoles, context.user.role, "Equipment Manager");
-    const [events, profiles, attendanceCrew, assignments, assets, loans, checklists, checklistTemplates, equipmentTemplates, sops, incidents, notifications, timeAlarms, content, audit, privateNotes, categories, eventActivity] = await Promise.all([
+    const [events, profiles, attendanceCrew, assignments, assets, loans, checklists, checklistTemplates, checklistAutoRules, equipmentTemplates, sops, incidents, notifications, timeAlarms, content, audit, privateNotes, categories, eventActivity] = await Promise.all([
       supabase.from("events").select("*").order("event_date"),
       supabase.rpc("list_crew_profile_cards"),
       supabase.rpc("list_event_attendance_crew"),
@@ -88,6 +90,7 @@ export async function GET() {
       supabase.from("equipment_loans").select("*, equipment_loan_returns(*)"),
       supabase.from("checklist_items").select("*, checklist_instances(event_id, assignment_id)"),
       supabase.from("checklist_templates").select("id, title, category, created_by, created_at, updated_at, checklist_template_versions(id, version, checklist_template_items(id, step_order, label, is_required))").order("created_at", { ascending: false }),
+      hasManagerAccess(context.user.accessRoles, context.user.role) ? supabase.from("checklist_template_auto_rules").select("template_id,enabled,recipient_mode,user_ids") : Promise.resolve({ data: [], error: null }),
       canManageEquipment ? supabase.from("equipment_templates").select("id,name,items,created_by,created_at,updated_at").order("created_at", { ascending: false }) : Promise.resolve({ data: [], error: null }),
       supabase.from("sops").select("*, sop_versions!sop_versions_sop_id_fkey(*, sop_steps(*))"),
       supabase.from("incidents").select("*"),
@@ -107,6 +110,9 @@ export async function GET() {
     const loanRows = rows<DbLoan>(loans, "Equipment loans");
     const checklistRows = rows<DbChecklist>(checklists, "Checklists");
     const templateRows = rows<DbChecklistTemplate>(checklistTemplates, "Checklist templates");
+    const autoRuleResult = checklistAutoRules as { data: { template_id: string; enabled: boolean; recipient_mode: "all_event_crew" | "selected_members"; user_ids: string[] | null }[] | null; error: { message: string; code?: string } | null };
+    const autoRuleSchemaMissing = Boolean(autoRuleResult.error && /checklist_template_auto_rules/i.test(autoRuleResult.error.message) && ["PGRST205", "42P01"].includes(autoRuleResult.error.code ?? ""));
+    const autoRuleRows = autoRuleSchemaMissing ? [] : rows(autoRuleResult, "Automatic checklist rules");
     const equipmentTemplateResult = equipmentTemplates as { data: DbEquipmentTemplate[] | null; error: { message: string; code?: string } | null };
     const equipmentTemplateSchemaNotApplied = Boolean(equipmentTemplateResult.error && /equipment_templates/i.test(equipmentTemplateResult.error.message) && ["PGRST205", "42P01"].includes(equipmentTemplateResult.error.code ?? ""));
     const equipmentTemplateRows = equipmentTemplateSchemaNotApplied ? [] : rows<DbEquipmentTemplate>(equipmentTemplateResult, "Equipment templates");
@@ -138,8 +144,9 @@ export async function GET() {
         const latest = [...(template.checklist_template_versions ?? [])].sort((a, b) => b.version - a.version)[0];
         return { id: template.id, name: template.title, category: normalizeChecklistProgramPhase(template.category) ?? "Pre-event", createdBy: template.created_by, createdAt: template.created_at, updatedAt: template.updated_at, tasks: (latest?.checklist_template_items ?? []).sort((a, b) => a.step_order - b.step_order).map((task) => ({ id: task.id, label: task.label, required: task.is_required })) };
       }),
+      checklistAutoRules: autoRuleRows.map((rule) => ({ templateId: rule.template_id, enabled: rule.enabled, recipientMode: rule.recipient_mode, userIds: rule.user_ids ?? [] })),
       equipmentTemplates: equipmentTemplateRows.map((template) => ({ id: template.id, name: template.name, items: Array.isArray(template.items) ? template.items : [], createdBy: template.created_by, createdAt: template.created_at, updatedAt: template.updated_at })),
-        sops: sopRows.map((s) => { const versions = s.sop_versions ?? []; const version = versions.find((item) => item.id === s.current_version_id) ?? [...versions].sort((a, b) => b.version - a.version)[0]; const rawBlocks = Array.isArray(version?.rich_content) ? version.rich_content : []; const contentBlocks = rawBlocks.flatMap((block): NonNullable<AppData["sops"][number]["contentBlocks"]> => { if (!block || typeof block !== "object") return []; const item = block as Record<string, unknown>; if (["title", "heading", "subheading", "body"].includes(String(item.kind)) && typeof item.text === "string") { const runs = Array.isArray(item.runs) ? item.runs.flatMap((run) => { if (!run || typeof run !== "object" || typeof (run as Record<string, unknown>).text !== "string") return []; const value = run as Record<string, unknown>; return [{ text: value.text as string, ...(value.bold === true ? { bold: true } : {}), ...(value.italic === true ? { italic: true } : {}), ...(value.underline === true ? { underline: true } : {}) }]; }) : undefined; return [{ kind: item.kind as "title" | "heading" | "subheading" | "body", text: item.text, fontSize: typeof item.fontSize === "number" ? item.fontSize : 16, ...(runs?.length ? { runs } : {}) }]; } if (item.kind === "image" && typeof item.path === "string") return [{ kind: "image", path: item.path, alt: typeof item.alt === "string" ? item.alt : "" }]; return []; }); return { id: s.id, title: s.title, category: s.category, status: s.status, version: version?.version ?? 1, summary: version?.purpose ?? "", steps: (version?.sop_steps ?? []).sort((a, b) => a.step_number - b.step_number).map((step) => step.instruction), contentBlocks, reviewRequired: !version?.reviewed_at, updatedAt: s.updated_at, assignedUserIds: s.assigned_user_ids ?? [], availableToAll: s.available_to_all ?? true }; }),
+        sops: sopRows.map((s) => { const versions = s.sop_versions ?? []; const version = versions.find((item) => item.id === s.current_version_id) ?? [...versions].sort((a, b) => b.version - a.version)[0]; const rawBlocks = Array.isArray(version?.rich_content) ? version.rich_content : []; const contentBlocks = rawBlocks.map(normalizeSopContentBlock).filter((block) => block !== null); return { id: s.id, title: s.title, category: s.category, status: s.status, version: version?.version ?? 1, summary: version?.purpose ?? "", steps: (version?.sop_steps ?? []).sort((a, b) => a.step_number - b.step_number).map((step) => step.instruction), contentBlocks, reviewRequired: !version?.reviewed_at, updatedAt: s.updated_at, assignedUserIds: s.assigned_user_ids ?? [], availableToAll: s.available_to_all ?? true }; }),
       incidents: incidentRows.map((i) => ({ id: i.id, eventId: i.event_id ?? undefined, assetId: i.asset_id ?? undefined, reportedBy: i.reported_by, category: i.category, severity: i.severity, description: i.description, immediateAction: i.immediate_action ?? undefined, photos: i.photos ?? [], status: i.status, createdAt: i.created_at, resolution: i.resolution_notes ?? undefined })),
       categories: {
         equipment: categoryRows.filter((row) => row.category_type === "equipment").map((row) => row.category_name),

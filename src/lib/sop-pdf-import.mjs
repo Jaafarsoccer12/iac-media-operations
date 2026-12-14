@@ -1,5 +1,4 @@
 const maxPages = 100;
-const maxBlocks = 200;
 const maxBlockLength = 4000;
 
 function textSize(item) {
@@ -136,7 +135,6 @@ export function pdfTextPagesToSopBlocks(pages) {
     previousBodyLine = line;
   });
   flushBody();
-  if (output.length > maxBlocks) throw new Error(`This PDF has more than ${maxBlocks} sections. Split it into smaller SOPs before importing.`);
   return output;
 }
 

@@ -2,17 +2,25 @@ import type { SopContentBlock, SopTextRun } from "@/lib/types";
 
 type ImportTextBlock = Extract<SopContentBlock, { kind: "title" | "heading" | "subheading" | "body" }>;
 type ImportSegment = { kind: "text"; runs: SopTextRun[] } | { kind: "image"; dataUrl: string; alt: string };
-type Marks = Pick<SopTextRun, "bold" | "italic" | "underline">;
+type Marks = Pick<SopTextRun, "bold" | "italic" | "underline" | "color" | "highlight" | "fontSize">;
+type BlockFormatting = Pick<ImportTextBlock, "alignment" | "indent" | "listType" | "listLevel">;
 
 const blockDefaults = { title: 32, heading: 24, subheading: 19, body: 16 } as const;
-const maxBlocks = 200;
 const maxTextLength = 4000;
 
 function pushRun(runs: SopTextRun[], text: string, marks: Marks) {
   if (!text) return;
   const previous = runs.at(-1);
-  if (previous && Boolean(previous.bold) === Boolean(marks.bold) && Boolean(previous.italic) === Boolean(marks.italic) && Boolean(previous.underline) === Boolean(marks.underline)) previous.text += text;
-  else runs.push({ text, ...(marks.bold ? { bold: true } : {}), ...(marks.italic ? { italic: true } : {}), ...(marks.underline ? { underline: true } : {}) });
+  if (previous && Boolean(previous.bold) === Boolean(marks.bold) && Boolean(previous.italic) === Boolean(marks.italic) && Boolean(previous.underline) === Boolean(marks.underline) && previous.color === marks.color && previous.highlight === marks.highlight && previous.fontSize === marks.fontSize) previous.text += text;
+  else runs.push({ text, ...(marks.bold ? { bold: true } : {}), ...(marks.italic ? { italic: true } : {}), ...(marks.underline ? { underline: true } : {}), ...(marks.color ? { color: marks.color } : {}), ...(marks.highlight ? { highlight: marks.highlight } : {}), ...(marks.fontSize ? { fontSize: marks.fontSize } : {}) });
+}
+
+function importColor(value: string) {
+  const hex = value.trim().match(/^#[0-9a-f]{6}$/i)?.[0];
+  if (hex) return hex.toLowerCase();
+  const rgb = value.match(/^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/i);
+  if (!rgb) return undefined;
+  return `#${rgb.slice(1, 4).map((part) => Math.min(255, Number(part)).toString(16).padStart(2, "0")).join("")}`;
 }
 
 function readInline(node: Node, marks: Marks, segments: ImportSegment[]) {
@@ -41,12 +49,15 @@ function readInline(node: Node, marks: Marks, segments: ImportSegment[]) {
   const nextMarks: Marks = {
     bold: marks.bold || ["B", "STRONG"].includes(node.tagName),
     italic: marks.italic || ["I", "EM"].includes(node.tagName),
-    underline: marks.underline || node.tagName === "U",
+    underline: marks.underline || node.tagName === "U" || node.style.textDecoration.includes("underline"),
+    color: importColor(node.style.color || node.getAttribute("color") || "") ?? marks.color,
+    highlight: importColor(node.style.backgroundColor || "") ?? marks.highlight,
+    fontSize: Number.isFinite(Number.parseFloat(node.style.fontSize)) ? Math.min(48, Math.max(10, Math.round(Number.parseFloat(node.style.fontSize)))) : marks.fontSize,
   };
   for (const child of Array.from(node.childNodes)) readInline(child, nextMarks, segments);
 }
 
-function normalizeSegments(segments: ImportSegment[], kind: ImportTextBlock["kind"], output: SopContentBlock[]) {
+function normalizeSegments(segments: ImportSegment[], kind: ImportTextBlock["kind"], output: SopContentBlock[], formatting: BlockFormatting = {}) {
   const firstText = segments.find((segment): segment is Extract<ImportSegment, { kind: "text" }> => segment.kind === "text");
   const lastText = [...segments].reverse().find((segment): segment is Extract<ImportSegment, { kind: "text" }> => segment.kind === "text");
   if (firstText?.runs[0]) firstText.runs[0].text = firstText.runs[0].text.trimStart();
@@ -73,13 +84,12 @@ function normalizeSegments(segments: ImportSegment[], kind: ImportTextBlock["kin
         else remainingRuns = [{ ...run, text: run.text.slice(room) }, ...remainingRuns.slice(1)];
       }
       const chunkText = take.map((run) => run.text).join("");
-      if (chunkText.trim()) output.push({ kind, text: chunkText, fontSize: blockDefaults[kind], runs: take });
+      if (chunkText.trim()) output.push({ kind, text: chunkText, fontSize: blockDefaults[kind], runs: take, ...formatting });
     }
   }
 }
 
 export function sopHtmlToEditableBlocks(html: string): SopContentBlock[] {
-  if (html.length > 5_000_000) throw new Error("This Word document is too large to import. Save a smaller copy and try again.");
   const parsed = new DOMParser().parseFromString(html, "text/html");
   const output: SopContentBlock[] = [];
 
@@ -87,32 +97,29 @@ export function sopHtmlToEditableBlocks(html: string): SopContentBlock[] {
     const tag = element.tagName.toUpperCase();
     if (tag === "UL" || tag === "OL") {
       const ordered = tag === "OL";
-      let itemNumber = Number.parseInt(element.getAttribute("start") ?? "1", 10) || 1;
       for (const item of Array.from(element.children).filter((child) => child.tagName === "LI")) {
         const itemSegments: ImportSegment[] = [];
         for (const child of Array.from(item.childNodes)) if (!(child instanceof HTMLElement && ["UL", "OL"].includes(child.tagName))) readInline(child, {}, itemSegments);
-        const prefix = `${"  ".repeat(listDepth)}${ordered ? `${itemNumber++}.` : "•"} `;
-        if (itemSegments[0]?.kind === "text") itemSegments[0].runs.unshift({ text: prefix });
-        else itemSegments.unshift({ kind: "text", runs: [{ text: prefix }] });
-        normalizeSegments(itemSegments, "body", output);
+        normalizeSegments(itemSegments, "body", output, { listType: element.getAttribute("data-iac-list-type") === "checklist" ? "checklist" : ordered ? "numbered" : "bullet", listLevel: listDepth });
         for (const nested of Array.from(item.children).filter((child) => ["UL", "OL"].includes(child.tagName))) addElement(nested, listDepth + 1);
       }
       return;
     }
     if (tag === "TABLE") {
-      for (const row of Array.from(element.querySelectorAll("tr"))) {
-        const cells = Array.from(row.children).filter((cell) => ["TD", "TH"].includes(cell.tagName));
-        const runs: SopTextRun[] = [];
-        cells.forEach((cell, index) => {
-          if (index) pushRun(runs, "  |  ", {});
-          const cellSegments: ImportSegment[] = [];
-          for (const child of Array.from(cell.childNodes)) readInline(child, {}, cellSegments);
-          for (const segment of cellSegments) if (segment.kind === "text") for (const run of segment.runs) pushRun(runs, run.text, run);
+      const rows = Array.from(element.querySelectorAll("tr")).map((row) => {
+        const header = Array.from(row.children).some((cell) => cell.tagName === "TH");
+        const cells = Array.from(row.children).filter((cell) => ["TD", "TH"].includes(cell.tagName)).slice(0, 12).map((cell) => {
+          const segments: ImportSegment[] = [];
+          for (const child of Array.from(cell.childNodes)) readInline(child, {}, segments);
+          const runs = segments.flatMap((segment) => segment.kind === "text" ? segment.runs : []);
+          return { text: runs.map((run) => run.text).join(""), ...(runs.length ? { runs } : {}) };
         });
-        normalizeSegments([{ kind: "text", runs }], "body", output);
-      }
+        return cells.length ? { cells, ...(header ? { header: true } : {}) } : null;
+      }).filter((row): row is NonNullable<typeof row> => row !== null).slice(0, 50);
+      if (rows.length) output.push({ kind: "table", rows });
       return;
     }
+    if (tag === "HR") { output.push({ kind: "divider" }); return; }
     if (tag === "DIV" && Array.from(element.children).some((child) => ["P", "H1", "H2", "H3", "UL", "OL", "TABLE", "DIV"].includes(child.tagName))) {
       for (const child of Array.from(element.children)) addElement(child, listDepth);
       return;
@@ -121,14 +128,17 @@ export function sopHtmlToEditableBlocks(html: string): SopContentBlock[] {
     const segments: ImportSegment[] = [];
     if (tag === "IMG") readInline(element, {}, segments);
     else for (const child of Array.from(element.childNodes)) readInline(child, {}, segments);
-    normalizeSegments(segments, kind, output);
+    const alignmentValue = (element as HTMLElement).style?.textAlign || element.getAttribute("align") || "left";
+    const alignment = ["left", "center", "right", "justify"].includes(alignmentValue) && alignmentValue !== "left" ? alignmentValue as BlockFormatting["alignment"] : undefined;
+    const marginLeft = Number.parseFloat((element as HTMLElement).style?.marginLeft ?? "");
+    const indent = Number.isFinite(marginLeft) ? Math.max(0, Math.min(8, Math.round(marginLeft / 24))) : undefined;
+    normalizeSegments(segments, kind, output, { ...(alignment ? { alignment } : {}), ...(indent ? { indent } : {}) });
   };
 
   for (const child of Array.from(parsed.body.childNodes)) {
     if (child instanceof HTMLElement) addElement(child);
     else if (child.nodeType === Node.TEXT_NODE && child.textContent?.trim()) normalizeSegments([{ kind: "text", runs: [{ text: child.textContent.trim() }] }], "body", output);
   }
-  if (output.length > maxBlocks) throw new Error(`This document has more than ${maxBlocks} sections. Split it into smaller SOPs before importing.`);
-  if (!output.some((block) => block.kind !== "image" && block.text.trim())) throw new Error("No readable text was found in that Word document.");
+  if (!output.some((block) => ("text" in block && block.text.trim()) || (block.kind === "table" && block.rows.some((row) => row.cells.some((cell) => cell.text.trim()))))) throw new Error("No readable text was found in that Word document.");
   return output;
 }

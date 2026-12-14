@@ -27,8 +27,10 @@ function normalizeDemoData(raw: PersistedDemoData): AppData {
   data.profiles = Array.isArray(data.profiles) ? data.profiles : [];
   data.assignments = Array.isArray(data.assignments) ? data.assignments : [];
   data.checklistTemplates = Array.isArray(data.checklistTemplates) ? data.checklistTemplates : [];
+  data.checklistAutoRules = Array.isArray(data.checklistAutoRules) ? data.checklistAutoRules : [];
   data.equipmentTemplates = Array.isArray(data.equipmentTemplates) ? data.equipmentTemplates : [];
   data.chatMessages = Array.isArray(data.chatMessages) ? data.chatMessages : [];
+  data.chatGroups = Array.isArray(data.chatGroups) ? data.chatGroups : [];
   data.timeAlarms = Array.isArray(data.timeAlarms) ? data.timeAlarms : [];
   if (data.categories) data.categories.checklists = orderChecklistProgramPhases(data.categories.checklists);
   const seeded = createDemoData();
