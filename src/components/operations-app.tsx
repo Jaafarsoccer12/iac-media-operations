@@ -741,7 +741,23 @@ export function OperationsApp() {
   const visibleNotificationAlert = notificationAlert?.alarmId && payload && !data.timeAlarms.some((entry) => entry.id === notificationAlert.alarmId && !entry.completedAt && !entry.cancelledAt)
     ? null
     : notificationAlert;
-  const allowedNav = useMemo(() => navItems.filter((item) => !item.needs || context?.capabilities.includes(item.needs)), [context]);
+  const [mixerAccess, setMixerAccess] = useState<{id: string; granted: boolean} | null>(null);
+  useEffect(() => {
+    const id = context?.user.id;
+    if (!id || context?.mode !== "supabase") return;
+    let active = true;
+    const check = async () => {
+      try {
+        const response = await fetch("/api/mixer", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}", signal: AbortSignal.timeout(7000) });
+        if (active && (response.ok || response.status === 403)) setMixerAccess({ id, granted: response.ok });
+      } catch { /* An offline relay must not affect other pages. */ }
+    };
+    void check();
+    const timer = window.setInterval(check, 60000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [context?.user.id, context?.mode]);
+  const mixerAllowed = context?.mode === "supabase" && (mixerAccess?.id === context.user.id ? mixerAccess.granted : context.capabilities.includes("view_mixer"));
+  const allowedNav = useMemo(() => navItems.filter((item) => item.key === "mixer" ? mixerAllowed : !item.needs || context?.capabilities.includes(item.needs)), [context, mixerAllowed]);
   const navCounts = useMemo(() => {
     const user = context?.user;
     if (!user) return { chat: 0, checklists: 0, notifications: 0 };
@@ -796,7 +812,7 @@ export function OperationsApp() {
 
   const renderPage = () => {
     switch (page) {
-      case "mixer": return context.capabilities.includes("view_mixer") ? <AudioMixer key={user.id} /> : null;
+      case "mixer": return mixerAllowed ? <AudioMixer key={user.id} people={data.profiles} userId={user.id} /> : <p>Mixer access is unavailable.</p>;
       case "dashboard": return <Dashboard data={data} user={user} setPage={setPage} currentTime={currentTime} />;
       case "time": return <TimePage data={data} user={user} run={doAction} />;
       case "chat": return <CrewChatPage user={user} mode={context.mode} />;

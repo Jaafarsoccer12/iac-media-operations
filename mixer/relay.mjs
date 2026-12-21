@@ -1,4 +1,4 @@
-import { authorize, permissions } from "./policy.mjs";
+import { authorize, effective, allowedKey, validateGrant } from "./policy.mjs";
 import { sign, verify } from "./ticket.mjs";
 import publicKey from "./monitor-public.json" with { type: "json" };
 
@@ -46,12 +46,56 @@ function send(ws, data) {
   if (ws?.readyState === 1) ws.send(JSON.stringify(data));
 }
 export class MixerHub {
+  constructor(ctx) {
+    this.storage = ctx.storage;
+  }
+  async access(user) {
+    user.grant = await this.storage.get("grant:" + user.uid);
+    return effective(user);
+  }
+  async manage(input) {
+    const { roles, uid, target, grant } = input;
+    if (!roles.includes("Administrator")) return new Response("Denied", { status: 403 });
+    if (target !== undefined) {
+      if (typeof target !== "string" || !/^[0-9a-f-]{36}$/.test(target) || target === uid)
+        return new Response("Invalid target", { status: 400 });
+      let next;
+      try {
+        next = grant === null ? null : validateGrant(grant);
+      } catch {
+        return new Response("Invalid permissions", { status: 400 });
+      }
+      const key = "grant:" + target;
+      await this.storage.transaction(async (tx) => {
+        const before = await tx.get(key);
+        if (next) await tx.put(key, next);
+        else await tx.delete(key);
+        await tx.put("access:" + Date.now() + ":" + crypto.randomUUID(), {
+          uid,
+          target,
+          before: before ?? null,
+          after: next,
+          at: Date.now(),
+        });
+      });
+      for (const [socket, user] of this.viewers)
+        if (user.uid === target) {
+          this.viewers.delete(socket);
+          socket.close(4001, "Permissions updated");
+        }
+    }
+    const grants = await this.storage.list({ prefix: "grant:" });
+    return Response.json({ grants: Object.fromEntries([...grants].map(([key, g]) => [key.slice(6), g])) });
+  }
   viewers = new Map();
   rates = new Map();
   bridge = null;
   async fetch(request) {
     this.sessionKey ??= crypto.randomUUID() + crypto.randomUUID();
     const path = new URL(request.url).pathname;
+    if (request.method === "POST" && path === "/manage") return this.manage(await request.json());
+    if (request.method === "POST" && path === "/access")
+      return Response.json(await this.access(await request.json()));
     if (path === "/issue" && request.method === "POST") {
       const { nonce, uid, name, roles } = await request.json();
       return Response.json(
@@ -112,11 +156,12 @@ export class MixerHub {
             });
             expire(12000);
           } else {
-            const rights = permissions(user.roles);
+            const { rights, channels } = await this.access(user);
+            if (ws.readyState !== 1) return;
             if (!rights.includes("status") || !user.uid) throw Error();
             const prev = this.viewers.get(ws);
             if (prev && prev.uid !== user.uid) throw Error();
-            this.viewers.set(ws, { ...user, rights, client: prev?.client ?? crypto.randomUUID() });
+            this.viewers.set(ws, { ...user, rights, channels, client: prev?.client ?? crypto.randomUUID() });
             expire(Math.max(1, user.exp - Date.now()));
             send(ws, { type: "ready", nonce, rights });
             if (this.bridge) send(this.bridge, { type: "watch" });
@@ -160,7 +205,8 @@ export class MixerHub {
           },
           this.commandKey,
         );
-        if (this.bridge === bridge) send(bridge, { type: "command", command });
+        if (this.bridge === bridge && this.viewers.get(ws) === actor)
+          send(bridge, { type: "command", command });
       } catch {
         ws.close(4003, "Invalid or unauthorized request");
       }
@@ -179,6 +225,7 @@ export class MixerHub {
         const { config, history, presets, lock, supervisedKeys, ...state } = msg;
         send(ws, {
           ...state,
+          writable: state.writable.filter((k) => allowedKey(user, k)),
           lock: lock && {
             name: lock.name,
             mine: lock.client === user.client,

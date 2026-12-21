@@ -777,3 +777,57 @@
     margin: auto;
   }
 }
+
+.access {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+.access select {
+  max-width: 100%;
+  width: 100%;
+  font-size: 16px;
+}
+.access fieldset {
+  display: grid;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  min-width: 0;
+  gap: 4px;
+}
+.access legend {
+  font-size: 13px;
+  font-weight: 700;
+  padding: 4px 6px;
+}
+.access label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 4px 10px;
+  border-radius: 5px;
+  background: var(--surface);
+  font-size: 13px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.access label:has(:checked) {
+  background: #243620;
+}
+.access input[type="checkbox"] {
+  appearance: auto;
+  width: 20px;
+  min-height: 20px;
+  height: 20px;
+  flex: none;
+  accent-color: #a6d852;
+  margin: 0;
+}
+.access p {
+  font-size: 13px;
+}
+.access .danger {
+  color: #ffadb3;
+}

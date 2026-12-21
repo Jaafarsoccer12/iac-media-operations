@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState, type CSSProperties, type PointerEvent } from "react";
 import { Expand, LockKeyhole, Minimize2, Radio, RefreshCw, SlidersVertical } from "lucide-react";
+import { MixerAccess } from "./mixer-access";
+import type { Profile } from "@/lib/types";
 import { spec, strips } from "../../mixer/policy.mjs";
 import { useMixer, type Status, type Change, type Preset } from "./use-mixer";
 import styles from "./audio-mixer.module.css";
@@ -802,7 +804,7 @@ function Presets({
   );
 }
 
-export default function AudioMixer() {
+export default function AudioMixer({ people, userId }: { people: Profile[]; userId: string }) {
   const { status: d, rights, notice, result, pending, request, view, retry } = useMixer();
   const [tab, setTab] = useState("Inputs");
   const [selected, select] = useState("i.0");
@@ -850,6 +852,7 @@ export default function AudioMixer() {
     ...(rights.includes("presets") || rights.includes("recall") ? ["Presets"] : []),
     ...(rights.includes("history") ? ["History"] : []),
     "Connection",
+    ...(rights.includes("override") ? ["Access"] : []),
   ];
   const bank = tab === "Inputs" ? strips.slice(0, 9) : [...strips.slice(9), "m"];
   return (
@@ -957,7 +960,9 @@ export default function AudioMixer() {
               </button>
             ))}
           </div>
-          {tab === "Connection" ? (
+          {tab === "Access" && rights.includes("override") ? (
+            <MixerAccess people={people} userId={userId} channelName={(s) => title(d, s)} />
+          ) : tab === "Connection" ? (
             <Connection data={d} request={request} pending={pending} />
           ) : tab === "History" ? (
             <div className={"panel " + styles.history}>
