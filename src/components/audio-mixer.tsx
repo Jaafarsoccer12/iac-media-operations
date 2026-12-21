@@ -299,20 +299,6 @@ function identity(key: string) {
   const band = key.match(/\.b([123])\./);
   return (band ? "Band " + band[1] + " · " : "") + (labels[field] ?? field);
 }
-function fullLabel(key: string) {
-  const field = spec(key)?.field ?? "";
-  const part = field.split(".");
-  if (part[0] === "aux")
-    return (
-      "Phones " +
-      (Number(part[1]) + 1) +
-      " · " +
-      (part[2] === "mute" ? "Mute" : part[2] === "value" ? "Send" : "Offset")
-    );
-  if (part[0] === "fx") return part[1] === "0" ? "Delay send" : "Reverb send";
-  const section = [...processors].reverse().find(([, slug]) => field.startsWith(slug + "."));
-  return (section ? section[0] + " · " : "") + identity(key);
-}
 function Parameter({ data, can, commit, path, label }: { path: string; label?: string } & EditorProps) {
   const rule = spec(path),
     value = data.values[path],
@@ -424,7 +410,7 @@ function Parameter({ data, can, commit, path, label }: { path: string; label?: s
           ) : !editable ? (
             <p>Preview only. This control is locked. No change will be sent.</p>
           ) : (
-            <p>Review this value before applying it to the physical mixer.</p>
+            <p>Apply the setting to the physical mixer.</p>
           )}
           <div className={styles.row}>
             <button type="button" onClick={() => dialog.current?.close()}>
@@ -436,7 +422,7 @@ function Parameter({ data, can, commit, path, label }: { path: string; label?: s
                 disabled={invalid || stale || target === original}
                 type="submit"
               >
-                Review change
+                Apply
               </button>
             )}
           </div>
@@ -836,21 +822,7 @@ export default function AudioMixer({ people, userId }: { people: Profile[]; user
     rights.includes(spec(key)?.permission ?? "");
   function commit(change: Change) {
     if (!can(change.key)) return;
-    const rule = spec(change.key)!;
-    if (
-      (rule.critical || rule.field === "mute" || (supervised && (!d?.lock || d.lock.supervised))) &&
-      !confirm(
-        (rule.strip === "settings" ? "DLZ Creator" : title(d!, rule.strip)) +
-          " · " +
-          fullLabel(change.key) +
-          "\n" +
-          displaySetting(change.key, change.from) +
-          " → " +
-          displaySetting(change.key, change.to) +
-          "\nApply to live hardware?",
-      )
-    )
-      return;
+    // The direct gesture or Apply action is the operator's authorization for one change.
     request("set", { changes: [change], confirm: true });
   }
   const tabs = [
@@ -937,7 +909,7 @@ export default function AudioMixer({ people, userId }: { people: Profile[]; user
       </div>
       {d?.lock?.mine && d.lock.supervised && (
         <div className={styles.notice} role="status">
-          Controls are ready. Each confirmed change affects live audio.
+          Controls are ready. Adjustments affect live audio.
         </div>
       )}
       {notice && (
