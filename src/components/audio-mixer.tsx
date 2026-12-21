@@ -49,7 +49,7 @@ function pct(v: number, min: number, max: number) {
   return 100 * Math.min(1, Math.max(0, (v - min) / (max - min)));
 }
 function show(key: string, v: number) {
-  if (/\.(mix|gain|value|thresh|depth|range|trim)$/.test(key)) return db(v);
+  if (/\.(mix|gain|value2?|thresh|depth|range|trim)$/.test(key)) return db(v);
   if (/\.(freq|lpf)$/.test(key)) return number(v) + " Hz";
   if (/\.(attack|hold|release|time|predelay)$/.test(key)) return number(v) + " ms";
   if (key.endsWith(".feedback")) return number(v) + "%";
@@ -62,9 +62,22 @@ function show(key: string, v: number) {
 
 type Adjust = { path: string; value: number; disabled: boolean; commit: (c: Change) => void; dial?: boolean };
 function Adjuster({ path, value, disabled, commit, dial }: Adjust) {
-  const drag = useRef<{ id: number; y: number; start: number; target: number; height: number } | null>(null);
+  const drag = useRef<{
+    id: number;
+    x: number;
+    y: number;
+    start: number;
+    target: number;
+    height: number;
+    cx: number;
+    cy: number;
+    lastAngle: number;
+    angle: number;
+    mode?: "turn" | "horizontal" | "vertical";
+  } | null>(null);
   const [draft, setDraft] = useState<number | null>(null);
-  const { min, max } = spec(path)!;
+  const rule = spec(path)!;
+  const { min, max } = rule;
   const step = path.endsWith(".pan")
     ? 0.01
     : /\.(q|ratio)$/.test(path)
@@ -73,6 +86,27 @@ function Adjuster({ path, value, disabled, commit, dial }: Adjust) {
         ? 1
         : 0.5;
   const bound = (n: number) => Math.min(max, Math.max(min, Number((Math.round(n / step) * step).toFixed(2))));
+  function safeDraft(target: number, from: number) {
+    if (!dial) return bound(target);
+    let low = min,
+      high = max;
+    if (/\.(gain|trim)$/.test(path)) high = Math.min(high, from + 2);
+    if (/\.(mix|value2?)$/.test(path)) high = Math.min(high, from < min ? -60 : from + 3);
+    if (path.endsWith(".feedback")) high = Math.min(high, from + 3, Math.max(from, 60));
+    if (rule.dsp && !rule.step && max > 1 && !/\.value2?$/.test(path) && from !== -200) {
+      low = Math.max(low, from - (max - min) * 0.25);
+      high = Math.min(high, from + (max - min) * 0.25);
+    }
+    if (path.endsWith(".pan")) {
+      low = Math.max(low, from - 0.25);
+      high = Math.min(high, from + 0.25);
+    }
+    if (low > high) return from;
+    let rounded = bound(Math.max(low, Math.min(high, target)));
+    if (rounded > high) rounded = Math.floor((high + 1e-8) / step) * step;
+    if (rounded < low) rounded = Math.ceil((low - 1e-8) / step) * step;
+    return Number(rounded.toFixed(2));
+  }
   const display = disabled ? value : (draft ?? value);
   const position = pct(display, min, max);
   function cancel() {
@@ -96,35 +130,73 @@ function Adjuster({ path, value, disabled, commit, dial }: Adjust) {
       aria-valuemax={max}
       aria-valuenow={Math.max(min, display)}
       aria-valuetext={show(path, display)}
+      title={dial ? "Drag up, down, left, right, or turn around the knob. Release to apply." : undefined}
       tabIndex={disabled ? -1 : 0}
       style={{ "--pos": position + "%", "--angle": position * 2.7 - 135 + "deg" } as CSSProperties}
       onPointerDown={(e) => {
         if (disabled || drag.current || e.button !== 0) return;
         e.preventDefault();
         e.currentTarget.setPointerCapture(e.pointerId);
+        const rect = e.currentTarget.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2,
+          cy = rect.top + rect.height / 2;
         drag.current = {
           id: e.pointerId,
           start: value,
           target: value,
+          x: e.clientX,
           y: e.clientY,
-          height: dial ? 200 : e.currentTarget.getBoundingClientRect().height,
+          height: dial ? 240 : rect.height,
+          cx,
+          cy,
+          lastAngle: Math.atan2(e.clientY - cy, e.clientX - cx),
+          angle: 0,
         };
       }}
       onPointerMove={(e) => {
         const d = drag.current;
         if (disabled || !d || d.id !== e.pointerId) return;
-        const delta = d.y - e.clientY;
-        if (Math.abs(delta) < 3) return;
-        d.target = bound(Math.max(min, d.start) + (delta * (max - min)) / d.height);
+        const dx = e.clientX - d.x,
+          dy = e.clientY - d.y;
+        if (!d.mode && Math.hypot(dx, dy) < 4) return;
+        if (!d.mode) {
+          const rx = d.x - d.cx,
+            ry = d.y - d.cy,
+            radius = Math.hypot(rx, ry);
+          const tangent = radius ? (-ry * dx + rx * dy) / radius : 0;
+          const radial = radius ? (rx * dx + ry * dy) / radius : 0;
+          d.mode =
+            dial && radius >= 18 && Math.abs(tangent) > Math.abs(radial) * 1.4
+              ? "turn"
+              : dial && Math.abs(dx) > Math.abs(dy)
+                ? "horizontal"
+                : "vertical";
+        }
+        let delta = d.mode === "horizontal" ? dx : -dy;
+        if (d.mode === "turn") {
+          const now = Math.atan2(e.clientY - d.cy, e.clientX - d.cx);
+          let turn = now - d.lastAngle;
+          if (turn > Math.PI) turn -= 2 * Math.PI;
+          if (turn < -Math.PI) turn += 2 * Math.PI;
+          d.angle += turn;
+          d.lastAngle = now;
+          delta = (d.angle * d.height) / (Math.PI * 1.5);
+        }
+        d.target = safeDraft(Math.max(min, d.start) + (delta * (max - min)) / d.height, d.start);
         setDraft(d.target);
       }}
       onLostPointerCapture={cancel}
       onPointerCancel={cancel}
       onPointerUp={end}
       onKeyDown={(e) => {
-        if (disabled || e.repeat || !["ArrowDown", "ArrowUp"].includes(e.key)) return;
+        if (disabled || e.repeat || !["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(e.key))
+          return;
         e.preventDefault();
-        commit({ key: path, from: value, to: bound(value + (e.key === "ArrowUp" ? step : -step)) });
+        commit({
+          key: path,
+          from: value,
+          to: safeDraft(value + (["ArrowUp", "ArrowRight"].includes(e.key) ? step : -step), value),
+        });
       }}
     >
       <i />
@@ -907,6 +979,7 @@ export default function AudioMixer({ people, userId }: { people: Profile[]; user
           </button>
         </div>
       </div>
+      {d?.ready && <p className={styles.knobHint}>Drag or turn a knob. Release to apply.</p>}
       {d?.lock?.mine && d.lock.supervised && (
         <div className={styles.notice} role="status">
           Controls are ready. Adjustments affect live audio.

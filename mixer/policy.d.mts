@@ -8,6 +8,7 @@ export function spec(key: string):
       max: number;
       step: number;
       critical: boolean;
+      dsp?: boolean;
       text?: boolean;
       choices?: number[];
     }
