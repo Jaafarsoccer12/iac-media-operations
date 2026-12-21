@@ -211,92 +211,410 @@ function Strip({
     </section>
   );
 }
-function Details({
-  data,
-  id,
-  can,
-  commit,
-}: {
-  data: Status;
-  id: string;
-  can: (key: string) => boolean;
-  commit: (c: Change) => void;
-}) {
-  const v = data.values;
-  const groups = [
-    ["Equalizer", "eq."],
-    ["High-pass", "eq.hp."],
-    ["Compressor", "comp."],
-    ["Noise gate", "gate."],
-    ["De-esser", "ds."],
-    ["Aux sends", "aux."],
-    ["Effects", "fx."],
-    [id.startsWith("f.") ? "Effect settings" : "Routing", ""],
-  ];
+type EditorProps = { data: Status; can: (key: string) => boolean; commit: (change: Change) => void };
+const modeNames = ["Standard", "Custom", "Fast Mix"];
+const colorNames = [
+  "Default",
+  "Pink",
+  "Red",
+  "Coral",
+  "Orange",
+  "Gold",
+  "Green",
+  "Mint",
+  "Teal",
+  "Blue",
+  "Purple",
+];
+const processors = [
+  [
+    "Equalizer",
+    "eq",
+    [
+      "b1.freq",
+      "b1.gain",
+      "b1.q",
+      "b1.bypass",
+      "b2.freq",
+      "b2.gain",
+      "b2.q",
+      "b2.bypass",
+      "b3.freq",
+      "b3.gain",
+      "b3.q",
+      "b3.bypass",
+    ],
+  ],
+  ["High-pass filter", "eq.hp", ["freq", "slope"]],
+  ["Noise gate", "gate", ["thresh", "depth", "attack", "hold", "release"]],
+  ["Compressor", "comp", ["thresh", "ratio", "gain", "attack", "hold", "release", "knee"]],
+  ["De-esser", "ds", ["freq", "thresh", "range", "q"]],
+] as const;
+const labels: Record<string, string> = {
+  freq: "Frequency",
+  gain: "Gain",
+  trim: "Trim",
+  q: "Q",
+  slope: "Slope",
+  thresh: "Threshold",
+  range: "Range",
+  depth: "Depth",
+  attack: "Attack",
+  hold: "Hold",
+  release: "Release",
+  ratio: "Ratio",
+  knee: "Knee",
+  bypass: "Processing",
+  time: "Time",
+  predelay: "Pre-delay",
+  lpf: "Low-pass",
+  feedback: "Feedback",
+  mix: "Level",
+  mute: "Mute",
+  pan: "Pan",
+  name: "Channel name",
+  color: "Channel color",
+  auxMixMode: "Mix mode",
+  send2usb: "USB 3–4",
+  procBypass: "Channel processing",
+};
+function displaySetting(key: string, v: number | string) {
+  if (typeof v === "string") return v || "Default";
+  if (key.endsWith(".auxMixMode")) return modeNames[v] ?? String(v);
+  if (key.endsWith(".color")) return colorNames[v] ?? String(v);
+  if (key.endsWith(".knee")) return v === 0 ? "Hard" : "Soft";
+  if (key.endsWith(".slope")) return v + " dB/oct";
+  if (key.endsWith(".bypass") || key.endsWith(".procBypass")) return v ? "Bypassed" : "Active";
+  if (key.endsWith(".value2")) return (v > 0 ? "+" : "") + db(v);
+  if (key.endsWith(".mute")) return v ? "Muted" : "Open";
+  return show(key, v);
+}
+function identity(key: string) {
+  if (key === "settings.bt.enabled") return "Bluetooth";
+  const field = key.split(".").at(-1)!;
+  const band = key.match(/\.b([123])\./);
+  return (band ? "Band " + band[1] + " · " : "") + (labels[field] ?? field);
+}
+function fullLabel(key: string) {
+  const field = spec(key)?.field ?? "";
+  const part = field.split(".");
+  if (part[0] === "aux")
+    return (
+      "Phones " +
+      (Number(part[1]) + 1) +
+      " · " +
+      (part[2] === "mute" ? "Mute" : part[2] === "value" ? "Send" : "Offset")
+    );
+  if (part[0] === "fx") return part[1] === "0" ? "Delay send" : "Reverb send";
+  const section = [...processors].reverse().find(([, slug]) => field.startsWith(slug + "."));
+  return (section ? section[0] + " · " : "") + identity(key);
+}
+function Parameter({ data, can, commit, path, label }: { path: string; label?: string } & EditorProps) {
+  const rule = spec(path),
+    value = data.values[path],
+    editable = can(path);
+  const name = label ?? identity(path);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [original, setOriginal] = useState<string | number>(value);
+  const [draft, setDraft] = useState("");
+  if (!rule || value === undefined) return null;
+  const toggle = rule.step === 1 && rule.min === 0 && rule.max === 1;
+  const list =
+    rule.choices ??
+    (path.endsWith(".auxMixMode")
+      ? [0, 1, 2]
+      : path.endsWith(".color")
+        ? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        : toggle
+          ? [0, 1]
+          : null);
+  const invalid = rule.text
+    ? !draft.trim() || draft.length > 24
+    : !draft || !Number.isFinite(Number(draft)) || Number(draft) < rule.min || Number(draft) > rule.max;
+  const stale = original !== value;
+  const target = rule.text ? draft.trim() : Number(draft);
+  const current = displaySetting(path, value);
+  const unit = typeof value === "number" ? displaySetting(path, 1).replace(/^\+?1\s*/, "") : "";
+  return (
+    <div className={styles.control}>
+      {!list && !rule.text && typeof value === "number" && (
+        <Adjuster dial path={path} value={value} disabled={!editable} commit={commit} />
+      )}
+      <button
+        type="button"
+        aria-label={name + " · " + current}
+        onClick={() => {
+          setOriginal(value);
+          setDraft(typeof value === "number" ? String(Math.max(rule.min, Number(value.toFixed(3)))) : value);
+          dialog.current?.showModal();
+        }}
+      >
+        <span>{name}</span>
+        <strong>
+          {path.endsWith(".color") && <i style={{ background: colors[Number(value)] }} />}
+          {current}
+        </strong>
+      </button>
+      <dialog ref={dialog} className={styles.dialog} aria-label={name}>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!editable || invalid || stale || target === original) return;
+            dialog.current?.close();
+            if (typeof original === "string" && typeof target === "string")
+              commit({ key: path, from: original, to: target });
+            if (typeof original === "number" && typeof target === "number")
+              commit({ key: path, from: original, to: target });
+          }}
+        >
+          <small>
+            {rule.strip === "settings" ? "DLZ Creator" : title(data, rule.strip)} · Current setting
+          </small>
+          <h3>
+            {name} · {current}
+          </h3>
+          {rule.text ? (
+            <label>
+              New channel name
+              <input maxLength={24} value={draft} onChange={(e) => setDraft(e.target.value)} />
+            </label>
+          ) : list ? (
+            <div className={styles.options}>
+              {list.map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  aria-pressed={Number(draft) === v}
+                  onClick={() => setDraft(String(v))}
+                >
+                  {path.endsWith(".color") && <i style={{ background: colors[v] }} />}
+                  {displaySetting(path, v)}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <label>
+              Proposed setting {unit ? "(" + unit + ")" : ""}
+              <input
+                type="number"
+                inputMode="decimal"
+                min={rule.min}
+                max={rule.max}
+                step={rule.step || "any"}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+              />
+              <input
+                type="range"
+                aria-label={"Adjust " + name}
+                min={rule.min}
+                max={rule.max}
+                step={rule.step || (rule.max >= 500 ? 1 : 0.01)}
+                value={Number(draft) || 0}
+                onChange={(e) => setDraft(e.target.value)}
+              />
+            </label>
+          )}
+          {stale ? (
+            <p role="alert">This setting changed at the console. Close and review it again.</p>
+          ) : !editable ? (
+            <p>Preview only. This control is locked. No change will be sent.</p>
+          ) : (
+            <p>Review this value before applying it to the physical mixer.</p>
+          )}
+          <div className={styles.row}>
+            <button type="button" onClick={() => dialog.current?.close()}>
+              Close
+            </button>
+            {editable && (
+              <button
+                className={styles.apply}
+                disabled={invalid || stale || target === original}
+                type="submit"
+              >
+                Review change
+              </button>
+            )}
+          </div>
+        </form>
+      </dialog>
+    </div>
+  );
+}
+function Details(props: EditorProps & { id: string }) {
+  const { data, id } = props,
+    v = data.values;
+  const prefix = id + ".";
+  const groups = processors.filter(([, p]) => typeof v[prefix + p + ".bypass"] === "number");
+  const basic = ["name", "color", "gain", "trim", "pan", "procBypass"].filter(
+    (f) => v[prefix + f] !== undefined && spec(prefix + f),
+  );
+  const sends = ["fx.0.value", "fx.1.value"].filter((f) => v[prefix + f] !== undefined);
   return (
     <div className={"panel " + styles.details}>
       <div className={styles.row}>
         <SlidersVertical size={16} />
         <strong>{title(data, id)}</strong>
-        {["gain", "pan"].map((field) => {
-          const key = id + "." + field;
-          if (typeof v[key] !== "number" || !spec(key)) return null;
-          return (
-            <div className={styles.row} key={key}>
-              <Adjuster path={key} value={Number(v[key])} disabled={!can(key)} commit={commit} dial />
-              <span>
-                {field === "gain" ? "Gain" : "Pan"}
-                <b>{show(key, Number(v[key]))}</b>
-              </span>
-            </div>
-          );
-        })}
         {v[id + ".lock"] === 1 && <small>Hardware lock</small>}
+        {typeof v[prefix + "phantom"] === "number" && (
+          <span className={styles.chip}>48 V · {v[prefix + "phantom"] ? "On" : "Off"}</span>
+        )}
+        {typeof v[prefix + "amix"] === "number" && (
+          <span className={styles.chip}>AutoMix · {v[prefix + "amix"] ? "On" : "Off"}</span>
+        )}
+        {typeof v[prefix + "src"] === "number" && (
+          <span className={styles.chip}>Source ID · {v[prefix + "src"]}</span>
+        )}
       </div>
-      <div className={styles.groups}>
-        {groups.map(([label, field]) => {
-          const prefix = id + "." + field;
-          const keys = Object.keys(v).filter(
-            (k) =>
-              k.startsWith(prefix) &&
-              (field
-                ? !(field === "eq." && k.includes(".hp."))
-                : /^(src|trim|mixminus|send2usb|send2ndi|auxMixMode|includeFx|phantom|amix|procBypass|fxtype|bypass|time|feedback|lpf|predelay)$/.test(
-                    k.slice(prefix.length),
-                  )),
-          );
-          if (!keys.length) return null;
-          return (
-            <details key={label}>
-              <summary>{label}</summary>
-              {keys.map((key) => {
-                const short = key
-                  .slice(prefix.length)
-                  .replace(/^(\d)\./, (_, i) => String(+i + 1) + " · ")
-                  .replaceAll(".", " · ");
-                const editable = can(key);
-                return (
-                  <div key={key} className={styles.parameter}>
-                    <span>{short}</span>
-                    {editable && key.endsWith(".bypass") ? (
-                      <button onClick={() => commit({ key, from: Number(v[key]), to: v[key] ? 0 : 1 })}>
-                        {v[key] ? "Bypassed" : "Active"}
-                      </button>
-                    ) : editable ? (
-                      <Adjuster dial path={key} value={Number(v[key])} disabled={false} commit={commit} />
-                    ) : null}
-                    <b>
-                      {typeof v[key] === "number" && (spec(key) || key.endsWith(".trim"))
-                        ? show(key, Number(v[key]))
-                        : number(v[key])}
-                    </b>
-                  </div>
-                );
-              })}
-            </details>
-          );
-        })}
+      {basic.length > 0 && (
+        <div className={styles.controls}>
+          {basic.map((f) => (
+            <Parameter key={f} {...props} path={prefix + f} />
+          ))}
+        </div>
+      )}
+      {sends.length > 0 && (
+        <>
+          <strong>Effects sends</strong>
+          <div className={styles.controls}>
+            {sends.map((f) => (
+              <Parameter
+                key={f}
+                {...props}
+                path={prefix + f}
+                label={f === "fx.0.value" ? "Delay send" : "Reverb send"}
+              />
+            ))}
+          </div>
+        </>
+      )}
+      {groups.map(([label, p, fields]) => {
+        const key = prefix + p + ".";
+        return (
+          <details key={p} className={styles.group} open={p === "eq"}>
+            <summary>
+              {label}
+              <span>{v[key + "bypass"] ? "Bypassed" : "Active"}</span>
+            </summary>
+            <div className={styles.controls}>
+              <Parameter {...props} path={key + "bypass"} label={label} />
+              {fields.map((f) => (
+                <Parameter key={f} {...props} path={key + f} />
+              ))}
+            </div>
+          </details>
+        );
+      })}
+      {id.startsWith("a.") && <HeadphoneMix {...props} id={id} />}
+      {id.startsWith("f.") && <Effect {...props} id={id} />}
+    </div>
+  );
+}
+function Effect(props: EditorProps & { id: string }) {
+  const { id } = props;
+  const keys =
+    id === "f.0" ? ["time", "feedback", "lpf", "mix", "mute"] : ["predelay", "time", "lpf", "mix", "mute"];
+  return (
+    <div className={styles.controls}>
+      {keys.map((f) => (
+        <Parameter
+          key={f}
+          {...props}
+          path={id + "." + f}
+          label={f === "time" ? (id === "f.0" ? "Delay time" : "Reverb time") : undefined}
+        />
+      ))}
+    </div>
+  );
+}
+function Effects(props: EditorProps) {
+  return (
+    <>
+      {["f.1", "f.0"].map((id) => (
+        <div className={"panel " + styles.details} key={id}>
+          <strong>{id === "f.0" ? "Delay" : "Reverb"}</strong>
+          <Effect {...props} id={id} />
+          <small>Send levels from each input</small>
+          <div className={styles.controls}>
+            {strips.slice(0, 8).map((s) => (
+              <Parameter
+                key={s}
+                {...props}
+                path={s + ".fx." + id.slice(-1) + ".value"}
+                label={title(props.data, s)}
+              />
+            ))}
+          </div>
+        </div>
+      ))}
+    </>
+  );
+}
+function HeadphoneMix(props: EditorProps & { id: string }) {
+  const { data, id } = props,
+    n = id.slice(-1),
+    v = data.values,
+    mode = Number(v[id + ".auxMixMode"]);
+  return (
+    <>
+      <div className={styles.controls}>
+        {["mix", "mute", "auxMixMode", "send2usb"].map((k) => (
+          <Parameter key={k} {...props} path={id + "." + k} />
+        ))}
       </div>
+      <p>
+        {
+          [
+            "Standard follows the main mix.",
+            "Custom uses independent levels for these headphones.",
+            "Fast Mix adjusts each channel relative to its main level.",
+          ][mode]
+        }
+      </p>
+      {v["settings.rec.toComputer"] === 1 && <p>Computer recording has priority over the USB 3–4 send.</p>}
+      {mode > 0 && (
+        <div className={styles.sendGrid}>
+          {strips.slice(0, 8).map((s) => {
+            const base = s + ".aux." + n + ".";
+            if (v[base + "mute"] === undefined) return null;
+            return (
+              <div key={s}>
+                <strong>{title(data, s)}</strong>
+                <Parameter
+                  {...props}
+                  path={base + (mode === 1 ? "value" : "value2")}
+                  label={mode === 1 ? "Send" : "Offset"}
+                />
+                <Parameter {...props} path={base + "mute"} />
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </>
+  );
+}
+function BluetoothPanel(props: EditorProps) {
+  const v = props.data.values;
+  return (
+    <div className={"panel " + styles.details}>
+      <div className={styles.row}>
+        <strong>Bluetooth</strong>
+        <span className={styles.chip}>
+          {["Disabled", "Unpaired", "Paired", "Connected"][Number(v.btStatus)] ?? "Status unavailable"}
+        </span>
+      </div>
+      {typeof v["settings.bt.enabled"] === "number" ? (
+        <div className={styles.controls}>
+          <Parameter {...props} path="settings.bt.enabled" label="Bluetooth power" />
+        </div>
+      ) : (
+        <p>Waiting for Bluetooth status from the mixer.</p>
+      )}
+      <p>
+        Switching Bluetooth off can disconnect the current audio source. Pair or disconnect a device on the
+        mixer.
+      </p>
     </div>
   );
 }
@@ -457,11 +775,16 @@ function Presets({
           </h4>
           {changes.map((c) => (
             <p key={c.key}>
-              {c.key} · {show(c.key, c.from)} → {show(c.key, c.to)}
+              {c.key} · {displaySetting(c.key, c.from)} → {displaySetting(c.key, c.to)}
             </p>
           ))}
           <button
-            disabled={!changes.length || !rights.includes("recall") || !changes.every((c) => can(c.key))}
+            disabled={
+              !!data.lock?.supervised ||
+              !changes.length ||
+              !rights.includes("recall") ||
+              !changes.every((c) => can(c.key))
+            }
             onClick={() => {
               if (
                 confirm(
@@ -491,25 +814,26 @@ export default function AudioMixer() {
     window.addEventListener("keydown", exit);
     return () => window.removeEventListener("keydown", exit);
   }, []);
+  const supervised = !!d?.supervisedKeys?.length && rights.includes("override");
   const can = (key: string) =>
     !!d?.ready &&
     !!d.lock?.mine &&
     !pending &&
-    d.writable.includes(key) &&
+    (d.lock.supervised ? (d.supervisedKeys ?? []) : d.writable).includes(key) &&
     rights.includes(spec(key)?.permission ?? "");
   function commit(change: Change) {
     if (!can(change.key)) return;
     const rule = spec(change.key)!;
     if (
-      (rule.critical || rule.field === "mute") &&
+      (rule.critical || rule.field === "mute" || d?.lock?.supervised) &&
       !confirm(
-        title(d!, rule.strip) +
+        (rule.strip === "settings" ? "DLZ Creator" : title(d!, rule.strip)) +
           " · " +
-          rule.field +
+          fullLabel(change.key) +
           "\n" +
-          show(change.key, change.from) +
+          displaySetting(change.key, change.from) +
           " → " +
-          show(change.key, change.to) +
+          displaySetting(change.key, change.to) +
           "\nApply to live hardware?",
       )
     )
@@ -518,6 +842,10 @@ export default function AudioMixer() {
   }
   const tabs = [
     "Inputs",
+    "Processing",
+    "Effects",
+    "Headphones",
+    "Bluetooth",
     "Outputs",
     ...(rights.includes("presets") || rights.includes("recall") ? ["Presets"] : []),
     ...(rights.includes("history") ? ["History"] : []),
@@ -538,14 +866,36 @@ export default function AudioMixer() {
           )}
         </div>
         <div className={styles.row}>
-          {d?.writable.length && rights.includes("remote") ? (
+          {d && (d.writable.length || supervised) && rights.includes("remote") ? (
             <>
               <button
+                className={styles.activate}
                 disabled={pending || (!!d.lock && !d.lock.mine)}
-                onClick={() => request(d.lock?.mine ? "release" : "take")}
+                onClick={() => {
+                  if (d.lock?.mine) request("release");
+                  else if (supervised) {
+                    if (
+                      confirm(
+                        "Authorize supervised testing on the physical DLZ for one minute? Each change needs a second confirmation. Matching readbacks enable that setting for permitted operators. Do not test during a program.",
+                      )
+                    )
+                      request("take", { supervised: true, confirm: true });
+                  } else request("take");
+                }}
               >
-                {d.lock?.mine ? "Lock controls" : d.lock ? "In use · " + d.lock.name : "Take control"}
+                {d.lock?.mine
+                  ? "Lock controls · " + (d.lock.remaining ?? 0) + "s"
+                  : d.lock
+                    ? "In use · " + d.lock.name
+                    : supervised
+                      ? "Start hardware test"
+                      : "Take control"}
               </button>
+              {supervised && !!d.writable.length && !d.lock && (
+                <button disabled={pending} onClick={() => request("take")}>
+                  Use verified controls
+                </button>
+              )}
               {d.lock && !d.lock.mine && rights.includes("override") && (
                 <button
                   onClick={() => {
@@ -567,6 +917,12 @@ export default function AudioMixer() {
           </button>
         </div>
       </div>
+      {d?.lock?.mine && d.lock.supervised && (
+        <div className={styles.notice} role="status">
+          Hardware test active. Each confirmed change affects live audio. Locking leaves the current settings
+          in place.
+        </div>
+      )}
       {notice && (
         <div role="alert" className={styles.notice}>
           {notice}{" "}
@@ -592,7 +948,8 @@ export default function AudioMixer() {
                 key={t}
                 onClick={() => {
                   setTab(t);
-                  if (t === "Outputs") select("a.0");
+                  if (t === "Outputs" || t === "Headphones") select("a.0");
+                  if (t === "Processing" && !strips.slice(0, 9).includes(selected)) select("i.0");
                   if (t === "Inputs") select("i.0");
                 }}
               >
@@ -625,6 +982,21 @@ export default function AudioMixer() {
             </div>
           ) : tab === "Presets" ? (
             <Presets data={d} request={request} rights={rights} can={can} pending={pending} />
+          ) : d.ready && tab === "Bluetooth" ? (
+            <BluetoothPanel data={d} can={can} commit={commit} />
+          ) : d.ready && tab === "Effects" ? (
+            <Effects data={d} can={can} commit={commit} />
+          ) : d.ready && (tab === "Headphones" || tab === "Processing") ? (
+            <>
+              <div className={styles.choices}>
+                {(tab === "Headphones" ? strips.slice(9, 13) : strips.slice(0, 9)).map((id) => (
+                  <button key={id} aria-pressed={selected === id} onClick={() => select(id)}>
+                    {title(d, id)}
+                  </button>
+                ))}
+              </div>
+              <Details key={selected + d.epoch} data={d} id={selected} can={can} commit={commit} />
+            </>
           ) : d.ready ? (
             <>
               <div key={tab + d.epoch} className={styles.bank}>
@@ -641,7 +1013,7 @@ export default function AudioMixer() {
                   />
                 ))}
               </div>
-              <Details data={d} id={selected} can={can} commit={commit} />
+              <Details key={selected + d.epoch} data={d} id={selected} can={can} commit={commit} />
             </>
           ) : (
             <p>Controls unavailable until a fresh snapshot arrives.</p>

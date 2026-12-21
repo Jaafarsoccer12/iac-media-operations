@@ -451,3 +451,329 @@
     max-width: 96px;
   }
 }
+.console .tabs {
+  flex-wrap: wrap;
+}
+.controls {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(min(195px, 100%), 1fr));
+}
+.control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.control .dial {
+  flex-shrink: 0;
+}
+.control > button {
+  flex: 1;
+  display: grid;
+  justify-items: start;
+  justify-content: stretch;
+  text-align: left;
+  gap: 3px;
+  padding: 4px 6px;
+  background: transparent;
+  border: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.control > button span {
+  font-size: 11px;
+  color: var(--muted);
+}
+.control > button strong {
+  font-variant-numeric: tabular-nums;
+}
+.control > button strong i,
+.options button i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  margin-right: 6px;
+}
+.group {
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
+}
+.group summary {
+  cursor: pointer;
+  min-height: 48px;
+  padding: 12px 2px;
+  font-weight: 600;
+  touch-action: manipulation;
+}
+.group summary span {
+  color: var(--muted);
+  font-size: 11px;
+  float: right;
+}
+.group[open] summary {
+  color: var(--blue);
+}
+.options,
+.choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.options button[aria-pressed="true"],
+.choices button[aria-pressed="true"],
+.console .apply {
+  color: white;
+  background: var(--blue);
+  border-color: var(--blue);
+}
+.dialog {
+  background: var(--surface);
+  color: var(--ink);
+  padding: 22px;
+  max-width: min(420px, 92vw);
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  box-shadow: var(--shadow);
+}
+.dialog::backdrop {
+  background: #081a38a6;
+  backdrop-filter: blur(3px);
+}
+.dialog form,
+.dialog label {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.dialog label {
+  font-size: 12px;
+  font-weight: 600;
+}
+.dialog input {
+  width: 100%;
+  min-width: 0;
+  font-size: 16px;
+  accent-color: var(--blue);
+}
+.dialog h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.dialog .row {
+  justify-content: flex-end;
+}
+.sendGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(208px, 100%), 1fr));
+  gap: 14px;
+}
+.sendGrid > div {
+  display: grid;
+  gap: 6px;
+}
+@media (max-width: 680px) {
+  .console .tabs {
+    gap: 2px;
+  }
+  .console .tabs button {
+    padding: 0 9px;
+  }
+  .controls {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .control {
+    padding: 7px 5px;
+    gap: 2px;
+  }
+  .control > button strong {
+    font-size: 12px;
+  }
+  .control > button span {
+    font-size: 10px;
+  }
+  .dialog {
+    padding: 16px;
+  }
+}
+
+.console {
+  color-scheme: dark;
+  --ink: #f7f8fa;
+  --line: #424449;
+  --surface: #252628;
+  --muted: #b9bbc2;
+  --green: #a6dc52;
+  --canvas: #101113;
+  --navy-2: #121314;
+  --blue: #99d8ff;
+  --blue-light: #173549;
+  --amber: #ffd564;
+  --amber-bg: #392a0d;
+  background: #0b0c0e;
+  border-radius: 12px;
+  padding: 8px;
+  gap: 6px;
+}
+.console :global(.panel) {
+  background: #1c1d20;
+  border: 1px solid #353639;
+  color: var(--ink);
+  box-shadow: none;
+  border-radius: 6px;
+  padding: 15px;
+  min-width: 0;
+}
+.console :is(h3, h4, label) {
+  color: var(--ink);
+}
+.console button,
+.console a,
+.console select,
+.console input {
+  border-radius: 5px;
+}
+.console .tabs {
+  gap: 2px;
+}
+.console .tabs button {
+  background: #343435;
+  color: #dedee0;
+  flex: 1;
+  padding: 0 10px;
+  border-radius: 1px;
+}
+.console .tabs button[aria-pressed="true"],
+.console .choices button[aria-pressed="true"],
+.console .options button[aria-pressed="true"] {
+  background: #d7d7da;
+  color: black;
+  border-color: transparent;
+}
+.console .bank {
+  gap: 2px;
+  background: #050506;
+  padding-bottom: 5px;
+}
+.console .strip {
+  background: #050506;
+  --muted: #bebfc4;
+  border: 1px solid #363638;
+  border-top: 3px solid var(--accent);
+  border-bottom: 3px solid var(--accent);
+  border-radius: 1px;
+  gap: 6px;
+  flex-basis: 103px;
+  padding: 5px;
+}
+.console .strip[data-main="true"] {
+  --accent: #ffcf00 !important;
+  --surface: #252628;
+  --line: #424449;
+}
+.console .strip[data-selected="true"] {
+  box-shadow:
+    inset 1px 0 #ccc,
+    inset -1px 0 #ccc;
+}
+.console .strip .name {
+  order: 5;
+  border: 0;
+  color: #fff;
+  padding: 8px 0;
+  width: 100%;
+  background: #161618;
+  border-radius: 1px;
+}
+.console .name small {
+  color: var(--accent);
+  font-size: 11px;
+}
+.console .strip .name[aria-pressed="true"] {
+  background: #d0d0d1;
+  color: black;
+}
+.console .strip .name[aria-pressed="true"] small {
+  color: #28292b;
+}
+.console .travel {
+  gap: 4px;
+  height: clamp(172px, 28vh, 330px);
+}
+.console .meters div {
+  background: #333;
+}
+.console .rail:before {
+  background: #363638;
+  width: 20px;
+  left: 12px;
+  border-radius: 0;
+}
+.console .rail i {
+  background: linear-gradient(#85858a, #3a3b3e 44%, var(--accent) 45% 55%, #252526 56%, #56575a);
+  border-color: #777;
+  border-radius: 3px;
+}
+.console .switches {
+  gap: 2px;
+}
+.console .switches [aria-pressed="true"][data-action="mute"] {
+  color: white;
+  background: #bc1f49;
+}
+.console .switches [aria-pressed="true"][data-action="solo"] {
+  color: black;
+  background: #ffcf00;
+}
+.console .dial {
+  background: radial-gradient(#3c3e42, #131415);
+  border-color: #53555b;
+  border-top-color: #a4d94e;
+}
+.console .rail small,
+.console .dial small,
+.console .apply,
+.console .settings form button,
+.console .activate {
+  background: #a6d852;
+  color: #10140d;
+  border-color: transparent;
+}
+.console .control {
+  border-radius: 5px;
+}
+.console .result {
+  position: sticky;
+  top: 4px;
+  z-index: 5;
+}
+@media (max-width: 680px) {
+  .console {
+    padding: 4px;
+  }
+  .console :global(.panel) {
+    padding: 10px;
+  }
+  .console .header .row {
+    gap: 5px;
+  }
+  .console .tabs button {
+    min-width: fit-content;
+  }
+  .console .control {
+    flex-wrap: wrap;
+  }
+  .console .control > button {
+    min-width: 60px;
+  }
+  .console .control .dial {
+    margin: auto;
+  }
+}

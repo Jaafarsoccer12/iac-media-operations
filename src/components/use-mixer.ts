@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 export type Values = Record<string, string | number>;
-export type Change = { key: string; from: number; to: number };
+export type Change = { key: string; from: number; to: number } | { key: string; from: string; to: string };
 export type Preset = { id: string; name: string; values: Record<string, number> };
 export type Status = {
   ready: boolean;
@@ -15,7 +15,8 @@ export type Status = {
   fault: string;
   values: Values;
   writable: string[];
-  lock: null | { name: string; mine: boolean };
+  lock: null | { name: string; mine: boolean; supervised?: boolean; remaining?: number };
+  supervisedKeys?: string[];
   config?: { name: string; ip: string; addresses: string[]; ceiling: number };
   history?: {
     at: string;
@@ -23,9 +24,9 @@ export type Status = {
     name: string;
     action: string;
     key?: string;
-    from?: number;
-    to?: number;
-    confirmed?: number;
+    from?: number | string;
+    to?: number | string;
+    confirmed?: number | string;
     ok: boolean | null;
     details?: string;
     error?: string;

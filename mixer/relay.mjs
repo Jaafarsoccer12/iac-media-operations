@@ -2,14 +2,26 @@ import { authorize, permissions } from "./policy.mjs";
 import { sign, verify } from "./ticket.mjs";
 import publicKey from "./monitor-public.json" with { type: "json" };
 
-async function authenticateDevice(ticket,nonce){
-  const key=await crypto.subtle.importKey("jwk",publicKey,{name:"ECDSA",namedCurve:"P-256"},false,["verify"]);
-  const valid=await crypto.subtle.verify({name:"ECDSA",hash:"SHA-256"},key,
-    Uint8Array.from(atob(ticket.signature),c=>c.charCodeAt(0)),new TextEncoder().encode(ticket.body));
-  if(!valid)throw Error("Unrecognized device");
-  const message=JSON.parse(ticket.body);
-  if(message.scope!=="bridge" || message.nonce!==nonce || !Number.isSafeInteger(message.exp) ||
-    message.exp<=Date.now() || message.exp>Date.now()+12000)throw Error("Invalid challenge");
+async function authenticateDevice(ticket, nonce) {
+  const key = await crypto.subtle.importKey("jwk", publicKey, { name: "ECDSA", namedCurve: "P-256" }, false, [
+    "verify",
+  ]);
+  const valid = await crypto.subtle.verify(
+    { name: "ECDSA", hash: "SHA-256" },
+    key,
+    Uint8Array.from(atob(ticket.signature), (c) => c.charCodeAt(0)),
+    new TextEncoder().encode(ticket.body),
+  );
+  if (!valid) throw Error("Unrecognized device");
+  const message = JSON.parse(ticket.body);
+  if (
+    message.scope !== "bridge" ||
+    message.nonce !== nonce ||
+    !Number.isSafeInteger(message.exp) ||
+    message.exp <= Date.now() ||
+    message.exp > Date.now() + 12000
+  )
+    throw Error("Invalid challenge");
   return message;
 }
 
@@ -19,8 +31,10 @@ const worker = {
     const origin = request.headers.get("Origin");
     if (
       request.headers.get("Upgrade")?.toLowerCase() !== "websocket" ||
-      request.method!=="GET" ||
-      (url.pathname === "/api/mixer/monitor" ? origin !== url.origin : url.pathname !== "/api/mixer/bridge" || origin)
+      request.method !== "GET" ||
+      (url.pathname === "/api/mixer/monitor"
+        ? origin !== url.origin
+        : url.pathname !== "/api/mixer/bridge" || origin)
     ) {
       return new Response("Forbidden", { status: 403 });
     }
@@ -36,11 +50,13 @@ export class MixerHub {
   rates = new Map();
   bridge = null;
   async fetch(request) {
-    this.sessionKey ??= crypto.randomUUID()+crypto.randomUUID();
-    const path=new URL(request.url).pathname;
-    if (path==="/issue" && request.method==="POST") {
-      const {nonce,uid,name,roles}=await request.json();
-      return Response.json(await sign({scope:"operator",nonce,uid,name,roles,exp:Date.now()+60000},this.sessionKey));
+    this.sessionKey ??= crypto.randomUUID() + crypto.randomUUID();
+    const path = new URL(request.url).pathname;
+    if (path === "/issue" && request.method === "POST") {
+      const { nonce, uid, name, roles } = await request.json();
+      return Response.json(
+        await sign({ scope: "operator", nonce, uid, name, roles, exp: Date.now() + 60000 }, this.sessionKey),
+      );
     }
     if (this.viewers.size >= 64) return new Response("Busy", { status: 429 });
     const [client, ws] = Object.values(new WebSocketPair());
@@ -78,16 +94,22 @@ export class MixerHub {
         if (msg.type === "auth") {
           if (waiting || (device && this.bridge === ws)) throw Error();
           waiting = true;
-          const user = device ? await authenticateDevice(msg.ticket,nonce) :
-            await verify(msg.ticket,this.sessionKey,"operator",nonce);
+          const user = device
+            ? await authenticateDevice(msg.ticket, nonce)
+            : await verify(msg.ticket, this.sessionKey, "operator", nonce);
           if (ws.readyState !== 1) return;
           nonce = crypto.randomUUID();
           if (device) {
             if (this.bridge && this.bridge !== ws) this.bridge.close(4002, "Replaced");
             this.bridge = ws;
             this.generation = crypto.randomUUID();
-            this.commandKey=crypto.randomUUID()+crypto.randomUUID();
-            send(ws, { type: "ready", generation: this.generation, commandKey:this.commandKey, watching: !!this.viewers.size });
+            this.commandKey = crypto.randomUUID() + crypto.randomUUID();
+            send(ws, {
+              type: "ready",
+              generation: this.generation,
+              commandKey: this.commandKey,
+              watching: !!this.viewers.size,
+            });
             expire(12000);
           } else {
             const rights = permissions(user.roles);
@@ -154,10 +176,16 @@ export class MixerHub {
       if (msg.type === "offline") send(ws, msg);
       if (msg.type === "result" && msg.client === user.client) send(ws, msg);
       if (msg.type === "status") {
-        const { config, history, presets, lock, ...state } = msg;
+        const { config, history, presets, lock, supervisedKeys, ...state } = msg;
         send(ws, {
           ...state,
-          lock: lock && { name: lock.name, mine: lock.client === user.client },
+          lock: lock && {
+            name: lock.name,
+            mine: lock.client === user.client,
+            supervised: lock.supervised,
+            remaining: Math.max(0, Math.ceil((lock.until - Date.now()) / 1000)),
+          },
+          supervisedKeys: user.rights.includes("override") ? supervisedKeys : undefined,
           config: user.rights.includes("configure") ? config : undefined,
           history: user.rights.includes("history") ? history : undefined,
           presets: user.rights.some((r) => ["presets", "recall"].includes(r)) ? presets : undefined,
