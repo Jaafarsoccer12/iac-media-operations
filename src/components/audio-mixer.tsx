@@ -819,15 +819,15 @@ export default function AudioMixer({ people, userId }: { people: Profile[]; user
   const supervised = !!d?.supervisedKeys?.length && rights.includes("override");
   const can = (key: string) =>
     !!d?.ready &&
-    !!d.lock?.mine &&
+    (!!d.lock?.mine || (!d.lock && supervised)) &&
     !pending &&
-    (d.lock.supervised ? (d.supervisedKeys ?? []) : d.writable).includes(key) &&
+    (!d.lock || d.lock.supervised ? (d.supervisedKeys ?? []) : d.writable).includes(key) &&
     rights.includes(spec(key)?.permission ?? "");
   function commit(change: Change) {
     if (!can(change.key)) return;
     const rule = spec(change.key)!;
     if (
-      (rule.critical || rule.field === "mute" || d?.lock?.supervised) &&
+      (rule.critical || rule.field === "mute" || (supervised && (!d?.lock || d.lock.supervised))) &&
       !confirm(
         (rule.strip === "settings" ? "DLZ Creator" : title(d!, rule.strip)) +
           " · " +
@@ -871,32 +871,36 @@ export default function AudioMixer({ people, userId }: { people: Profile[]; user
         <div className={styles.row}>
           {d && (d.writable.length || supervised) && rights.includes("remote") ? (
             <>
-              <button
-                className={styles.activate}
-                disabled={pending || (!!d.lock && !d.lock.mine)}
-                onClick={() => {
-                  if (d.lock?.mine) request("release");
-                  else if (supervised) {
-                    if (
-                      confirm(
-                        "Authorize supervised testing on the physical DLZ for one minute? Each change needs a second confirmation. Matching readbacks enable that setting for permitted operators. Do not test during a program.",
+              {supervised && !d.lock ? (
+                <span className={styles.chip}>Controls ready</span>
+              ) : (
+                <button
+                  className={styles.activate}
+                  disabled={pending || (!!d.lock && !d.lock.mine)}
+                  onClick={() => {
+                    if (d.lock?.mine) request("release");
+                    else if (supervised) {
+                      if (
+                        confirm(
+                          "Authorize supervised testing on the physical DLZ for one minute? Each change needs a second confirmation. Matching readbacks enable that setting for permitted operators. Do not test during a program.",
+                        )
                       )
-                    )
-                      request("take", { supervised: true, confirm: true });
-                  } else request("take");
-                }}
-              >
-                {d.lock?.mine
-                  ? "Lock controls · " + (d.lock.remaining ?? 0) + "s"
-                  : d.lock
-                    ? "In use · " + d.lock.name
-                    : supervised
-                      ? "Start hardware test"
-                      : "Take control"}
-              </button>
+                        request("take", { supervised: true, confirm: true });
+                    } else request("take");
+                  }}
+                >
+                  {d.lock?.mine
+                    ? "Release control · " + (d.lock.remaining ?? 0) + "s"
+                    : d.lock
+                      ? "In use · " + d.lock.name
+                      : supervised
+                        ? "Start hardware test"
+                        : "Take control"}
+                </button>
+              )}
               {supervised && !!d.writable.length && !d.lock && (
                 <button disabled={pending} onClick={() => request("take")}>
-                  Use verified controls
+                  Take control for presets
                 </button>
               )}
               {d.lock && !d.lock.mine && rights.includes("override") && (
@@ -922,8 +926,7 @@ export default function AudioMixer({ people, userId }: { people: Profile[]; user
       </div>
       {d?.lock?.mine && d.lock.supervised && (
         <div className={styles.notice} role="status">
-          Hardware test active. Each confirmed change affects live audio. Locking leaves the current settings
-          in place.
+          Controls are ready. Each confirmed change affects live audio.
         </div>
       )}
       {notice && (
