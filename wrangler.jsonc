@@ -1,7 +1,9 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "iac-media-team",
-  "main": ".open-next/worker.js",
+  "main": "mixer/worker.mjs",
+  "durable_objects": {"bindings":[{"name":"IAC_MIXER","class_name":"MixerHub"}]},
+  "migrations": [{"tag":"iac-dlz-v1","new_sqlite_classes":["MixerHub"]}],
   "compatibility_date": "2026-10-31",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,

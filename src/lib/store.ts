@@ -7,6 +7,7 @@ import { demoAccountSeed } from "@/lib/demo-account-seed";
 import type { AppData, AppRole, Profile, SessionContext } from "@/lib/types";
 import { normalizeAccessRoles, primaryAccessRole } from "@/lib/roles";
 import { can, roleChecklist } from "@/lib/policy.mjs";
+import { permissions as mixerPermissions } from "../../mixer/policy.mjs";
 import { normalizeChecklistProgramPhase, orderChecklistProgramPhases } from "@/lib/checklist-phases.mjs";
 
 const dataPath = process.env.IAC_DEMO_DATA_PATH || path.join(process.cwd(), ".local", "operations.json");
@@ -430,6 +431,9 @@ export function profileContext(user: Profile, mode: "demo" | "supabase"): Sessio
   const accessRoles = normalizeAccessRoles(user.accessRoles, user.role);
   const normalizedUser = { ...user, accessRoles, role: primaryAccessRole(accessRoles, user.role) };
   const capabilities = ["manage_system", "manage_events", "manage_team", "manage_equipment", "view_equipment", "manage_sops", "manage_content", "resolve_incidents", "view_reports", "view_team", "manage_checklists", "report_incidents", "complete_checklists", "update_content", "view_public_events", "view_sops", "view_notifications"].filter((capability) => can(accessRoles, capability));
+  if (mode === "supabase" && (user.id === process.env.MIXER_CMO_USER_ID || mixerPermissions(accessRoles).includes("status"))) {
+    capabilities.push("view_mixer");
+  }
   return { user: normalizedUser, mode, capabilities };
 }
 

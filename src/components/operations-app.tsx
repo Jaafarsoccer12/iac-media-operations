@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type CSSProperties, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import NextImage from "next/image";
+import dynamic from "next/dynamic";
+import { SlidersVertical } from "lucide-react";
 import {
   Activity, AlarmClock, AlertTriangle, ArrowDownToLine, ArrowRight, Bell, BookOpen, CalendarDays, Check,
   CheckCircle2, ChevronDown, ClipboardCheck, Clock3, FileText, GripHorizontal, HardDrive, Headphones, ImagePlus, LayoutDashboard,
@@ -13,7 +15,8 @@ import type { AppData, AppRole, ChatAttachment, ChatMessage, ChecklistTemplateTa
 import { hasAccessRole, hasManagerAccess } from "@/lib/roles";
 import { fileAsDataUrl, formatFileSize, prepareChatFile } from "@/lib/browser-media";
 
-type PageKey = "dashboard" | "time" | "chat" | "events" | "equipment" | "checklists" | "sops" | "incidents" | "reports" | "notifications" | "settings";
+const AudioMixer = dynamic(() => import("./audio-mixer"));
+type PageKey = "dashboard" | "time" | "chat" | "events" | "equipment" | "checklists" | "sops" | "incidents" | "reports" | "notifications" | "settings" | "mixer";
 type AppPayload = { context: SessionContext; data: AppData };
 type TeamAccount = { id: string; fullName: string; email: string; username: string; jobTitle: string; avatarUrl?: string; role: AppRole; accessRoles?: AppRole[]; active: boolean; qualification?: string; createdAt?: string; lastSignInAt: string | null };
 type ModalState = { type: string; id?: string; member?: TeamAccount; username?: string; secret?: string } | null;
@@ -57,9 +60,11 @@ const navItems: { key: PageKey; label: string; icon: typeof LayoutDashboard; nee
   { key: "reports", label: "Reports", icon: Activity, needs: "view_reports" },
   { key: "notifications", label: "Notifications", icon: Bell, needs: "view_notifications" },
   { key: "settings", label: "Settings", icon: Settings2, needs: "manage_system" },
+  { key: "mixer", label: "Audio Mixer", icon: SlidersVertical, needs: "view_mixer" },
 ];
 
 const pageTitles: Record<PageKey, string> = {
+  mixer: "Audio Mixer",
   dashboard: "Dashboard", events: "Events & calendar", equipment: "Equipment & inventory",
   checklists: "Checklists", sops: "SOP library",
   incidents: "Incidents", reports: "Reports", notifications: "Notifications", settings: "Administration", time: "Time & alarms", chat: "Crew chat",
@@ -791,6 +796,7 @@ export function OperationsApp() {
 
   const renderPage = () => {
     switch (page) {
+      case "mixer": return context.capabilities.includes("view_mixer") ? <AudioMixer key={user.id} /> : null;
       case "dashboard": return <Dashboard data={data} user={user} setPage={setPage} currentTime={currentTime} />;
       case "time": return <TimePage data={data} user={user} run={doAction} />;
       case "chat": return <CrewChatPage user={user} mode={context.mode} />;
