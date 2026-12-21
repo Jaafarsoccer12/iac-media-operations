@@ -1,8 +1,10 @@
 "use client";
 
 import { useEffect, useRef, useState, type CSSProperties, type PointerEvent } from "react";
+import { createPortal } from "react-dom";
 import { Expand, LockKeyhole, Minimize2, Radio, RefreshCw, SlidersVertical } from "lucide-react";
 import { MixerAccess } from "./mixer-access";
+import { ProcessorGraph } from "./processor-graph";
 import type { Profile } from "@/lib/types";
 import { spec, strips } from "../../mixer/policy.mjs";
 import { useMixer, type Status, type Change, type Preset } from "./use-mixer";
@@ -498,6 +500,7 @@ function Details(props: EditorProps & { id: string }) {
               {label}
               <span>{v[key + "bypass"] ? "Bypassed" : "Active"}</span>
             </summary>
+            <ProcessorGraph {...props} kind={p} />
             <div className={styles.controls}>
               <Parameter {...props} path={key + "bypass"} label={label} />
               {fields.map((f) => (
@@ -816,6 +819,14 @@ export default function AudioMixer({ people, userId }: { people: Profile[]; user
     window.addEventListener("keydown", exit);
     return () => window.removeEventListener("keydown", exit);
   }, []);
+  useEffect(() => {
+    if (!full) return;
+    const old = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = old;
+    };
+  }, [full]);
   const supervised = !!d?.supervisedKeys?.length && rights.includes("override");
   const can = (key: string) =>
     !!d?.ready &&
@@ -855,7 +866,7 @@ export default function AudioMixer({ people, userId }: { people: Profile[]; user
     ...(rights.includes("override") ? ["Access"] : []),
   ];
   const bank = tab === "Inputs" ? strips.slice(0, 9) : [...strips.slice(9), "m"];
-  return (
+  const content = (
     <div ref={view} className={styles.console + " " + (full ? styles.full : "")}>
       <div className={"panel " + styles.header}>
         <div className={styles.row}>
@@ -1030,4 +1041,5 @@ export default function AudioMixer({ people, userId }: { people: Profile[]; user
       )}
     </div>
   );
+  return full ? createPortal(content, document.body) : content;
 }

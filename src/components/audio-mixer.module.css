@@ -831,3 +831,82 @@
 .access .danger {
   color: #ffadb3;
 }
+.full {
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  box-sizing: border-box;
+  grid-auto-rows: max-content;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.full .bank {
+  flex-shrink: 0;
+}
+.full :global(.scroll-reveal) {
+  opacity: 1;
+  translate: none;
+  transition: none;
+}
+.full .travel {
+  flex: 0 0 clamp(172px, 28vh, 330px);
+}
+.graphWrap {
+  display: grid;
+  gap: 6px;
+  margin: 4px 0 14px;
+  padding: 12px;
+  border: 1px solid #444;
+  border-radius: 5px;
+  background: #080809;
+  min-width: 0;
+}
+.graphHeading {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.graphHeading span {
+  color: var(--muted);
+  font-size: 11px;
+}
+.graph {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-height: 160px;
+  background: #050506;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.graphAxis {
+  fill: #bfc1c4;
+  font:
+    11px ui-sans-serif,
+    sans-serif;
+}
+.graphHandle {
+  cursor: grab;
+  touch-action: none;
+}
+.graphHandle:active {
+  cursor: grabbing;
+}
+.graphHandle:focus-visible circle:nth-child(2) {
+  stroke: white;
+  stroke-width: 4px;
+}
+.graphWrap > small {
+  margin: 0;
+  line-height: 1.4;
+}
+@media (max-width: 680px) {
+  .graphWrap {
+    padding: 6px;
+  }
+  .graph {
+    min-height: 160px;
+  }
+}
