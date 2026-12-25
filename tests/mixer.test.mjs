@@ -119,6 +119,26 @@ test("received hardware deltas update state without transmitting a command", () 
   assert.equal(updates, 1);
   assert.equal(d.raw["i.0.mix"], -4);
 });
+test("matching hardware readback completes a control change without the fallback delay", async () => {
+  const d = new Device();
+  d.ready = true; d.lastVU = Date.now();
+  d.raw = { version, "i.0.mix": -12 };
+  let snapshots = 0;
+  d.send = () => { d.raw["i.0.mix"] = -9; d.emit("state"); };
+  d.snapshot = async () => { snapshots++; return d.raw; };
+  assert.equal(await d.setAndRead("i.0.mix", -9), -9);
+  assert.equal(snapshots, 0);
+});
+test("a change without an immediate readback still uses a full snapshot", async () => {
+  const d = new Device();
+  d.ready = true; d.lastVU = Date.now();
+  d.raw = { version, "i.0.mix": -12 };
+  let snapshots = 0;
+  d.send = () => {};
+  d.snapshot = async () => { snapshots++; return { ...d.raw, "i.0.mix": -9 }; };
+  assert.equal(await d.setAndRead("i.0.mix", -9), -9);
+  assert.equal(snapshots, 1);
+});
 test("authenticated messages reject tampering, expiry and reuse after reconnect", async (t) => {
   const { pack, c } = fixture(t);
   const token = await pack({ action: "take" });

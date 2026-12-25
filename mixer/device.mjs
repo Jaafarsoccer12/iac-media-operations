@@ -176,10 +176,19 @@ export class Device extends EventEmitter {
   async setAndRead(key, value) {
     if (!this.ready || this.raw.version !== version || Date.now() - this.lastVU > 1500)
       throw Error("No recent compatible hardware state");
-    this.send({ [key]: value });
     const epoch = this.epoch;
-    await new Promise((r) => setTimeout(r, 100));
+    const changed = await new Promise((resolve, reject) => {
+      const cleanup = () => { clearTimeout(timer); this.off("state", onState); };
+      const onState = () => {
+        if (epoch !== this.epoch || !this.ready) { cleanup(); reject(Error("Connection changed. Result unknown.")); }
+        else if (this.raw[key] === value) { cleanup(); resolve(true); }
+      };
+      const timer = setTimeout(() => { cleanup(); resolve(false); }, 100);
+      this.on("state", onState);
+      try { this.send({ [key]: value }); } catch (error) { cleanup(); reject(error); }
+    });
     if (epoch !== this.epoch) throw Error("Connection changed. Result unknown.");
+    if (changed) return this.raw[key];
     const fresh = await this.snapshot();
     return fresh[key];
   }
