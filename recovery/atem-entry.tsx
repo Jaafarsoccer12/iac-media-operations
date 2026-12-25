@@ -48,13 +48,71 @@ function TransitionBar({value,disabled,commit}:{value:number;disabled:boolean;co
 function SelectSource({label,value,inputs,disabled,onChange}:{label:string;value:number;inputs:Input[];disabled:boolean;onChange:(v:number)=>void}) {
   return <label className="atem-field">{label}<select aria-label={label} value={value??0} disabled={disabled} onChange={e=>onChange(Number(e.target.value))}>{inputs.map(i=><option key={i.id} value={i.id}>{i.name || i.short || `Source ${i.id}`}</option>)}</select></label>;
 }
-function VideoMonitor() {
-  const video=useRef<HTMLVideoElement>(null), stream=useRef<MediaStream|null>(null);
-  const [active,setActive]=useState(false),[error,setError]=useState(''),[devices,setDevices]=useState<MediaDeviceInfo[]>([]),[selected,setSelected]=useState('');
-  const stop=()=>{stream.current?.getTracks().forEach(track=>track.stop());stream.current=null;if(video.current)video.current.srcObject=null;setActive(false);};
-  useEffect(()=>()=>{stream.current?.getTracks().forEach(track=>track.stop());},[]);
-  async function connect(deviceId?:string){try{if(!navigator.mediaDevices?.getUserMedia)throw Error('Camera access is unavailable in this browser.');const next=await navigator.mediaDevices.getUserMedia({video:deviceId?{deviceId:{exact:deviceId}}:true,audio:false});stream.current?.getTracks().forEach(track=>track.stop());stream.current=next;if(video.current)video.current.srcObject=next;setSelected(next.getVideoTracks()[0]?.getSettings().deviceId||deviceId||'');setActive(true);setError('');try{setDevices((await navigator.mediaDevices.enumerateDevices()).filter(x=>x.kind==='videoinput'));}catch{setDevices([]);}}catch(e){setError(e instanceof Error?e.message:'Could not open the video source.');}}
-  return <details className="atem-monitor"><summary>Video monitor <span>{active?'Connected':'Open capture source'}</span></summary><div className="atem-monitor-body"><video ref={video} autoPlay muted playsInline aria-label="Capture device video"/><div><p>See the ATEM webcam or a multiview capture connected to this device. The picture depends on the ATEM output selected.</p><p>For an iPad, a capture device connected to the IAC computer needs a separate video connection to the iPad.</p>{active&&devices.length>1&&<label className="atem-field">Video source<select value={selected} onChange={e=>void connect(e.target.value)}>{devices.map((x,i)=><option key={x.deviceId} value={x.deviceId}>{x.label||`Camera ${i+1}`}</option>)}</select></label>}<button onClick={active?stop:()=>void connect()}>{active?'Stop video':'Connect video source'}</button>{error&&<p role="alert">{error}</p>}</div></div></details>;
+function VideoPublisher() {
+  const local=useRef<HTMLVideoElement>(null),stream=useRef<MediaStream|null>(null),socket=useRef<WebSocket|null>(null),peers=useRef(new Map<string,{id:string,pc:RTCPeerConnection}>()),renew=useRef(0),generation=useRef(0);
+  const [state,setState]=useState<'idle'|'connecting'|'sharing'>('idle'),[error,setError]=useState('');
+  const release=()=>{generation.current++;window.clearTimeout(renew.current);socket.current?.close();socket.current=null;for(const item of peers.current.values())item.pc.close();peers.current.clear();stream.current?.getTracks().forEach(t=>t.stop());stream.current=null;if(local.current)local.current.srcObject=null;};
+  const stop=()=>{release();setState('idle');};useEffect(()=>()=>release(),[]);
+  async function share(){
+    release();const run=generation.current;setError('');setState('connecting');
+    const fail=(message:string)=>{if(generation.current!==run)return;release();setState('idle');setError(message);};
+    try{
+      if(!navigator.mediaDevices?.getUserMedia)throw Error('Camera access is unavailable on this device.');
+      let devices=await navigator.mediaDevices.enumerateDevices(),camera=devices.find(x=>x.kind==='videoinput'&&/blackmagic|atem/i.test(x.label));
+      let capture:MediaStream;
+      if(!camera){const temp=await navigator.mediaDevices.getUserMedia({video:true,audio:false});devices=await navigator.mediaDevices.enumerateDevices();camera=devices.find(x=>x.kind==='videoinput'&&/blackmagic|atem/i.test(x.label));if(!camera){temp.getTracks().forEach(t=>t.stop());throw Error('The ATEM USB camera was not found on this device.');}if(temp.getVideoTracks()[0]?.getSettings().deviceId===camera.deviceId)capture=temp;else{temp.getTracks().forEach(t=>t.stop());capture=await navigator.mediaDevices.getUserMedia({video:{deviceId:{exact:camera.deviceId}},audio:false});}}
+      else capture=await navigator.mediaDevices.getUserMedia({video:{deviceId:{exact:camera.deviceId}},audio:false});
+      if(generation.current!==run){capture.getTracks().forEach(t=>t.stop());return;}stream.current=capture;if(local.current)local.current.srcObject=capture;capture.getVideoTracks()[0].onended=()=>fail('The ATEM USB camera disconnected.');
+      const info=await api({});if(generation.current!==run)return;const ws=socket.current=new WebSocket(info.url);let registered=false;
+      ws.onmessage=async event=>{if(generation.current!==run)return;try{const m=JSON.parse(event.data);
+        if(m.type==='challenge'){const x=await api({nonce:m.nonce});if(generation.current===run&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'auth',ticket:x.ticket}));}
+        if(m.type==='ready'){window.clearTimeout(renew.current);renew.current=window.setTimeout(async()=>{try{const x=await api({nonce:m.nonce});if(generation.current===run&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'auth',ticket:x.ticket}));}catch{fail('Your sharing session expired.');}},45000);if(!registered){registered=true;ws.send(JSON.stringify({type:'videoPublish'}));}}
+        if(m.type==='videoPublishing')setState('sharing');if(m.type==='videoPublishError')fail(m.message||'Could not start sharing.');
+        if(m.type==='videoStop'){const entry=peers.current.get(m.client);if(entry&&entry.id===m.id){peers.current.delete(m.client);entry.pc.close();}}
+        if(m.type==='videoOffer'){
+          const previous=peers.current.get(m.client);if(previous)previous.pc.close();
+          if(peers.current.size>=8&&!previous){ws.send(JSON.stringify({type:'videoError',client:m.client,id:m.id}));return;}
+          const pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});peers.current.set(m.client,{id:m.id,pc});
+          try{for(const track of capture.getVideoTracks())pc.addTrack(track,capture);await pc.setRemoteDescription({type:'offer',sdp:m.sdp});await pc.setLocalDescription(await pc.createAnswer());await new Promise<void>(resolve=>{if(pc.iceGatheringState==='complete')return resolve();const done=()=>{if(pc.iceGatheringState==='complete'){pc.removeEventListener('icegatheringstatechange',done);resolve();}};pc.addEventListener('icegatheringstatechange',done);window.setTimeout(()=>{pc.removeEventListener('icegatheringstatechange',done);resolve();},4000);});if(generation.current===run&&peers.current.get(m.client)?.id===m.id&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'videoAnswer',client:m.client,id:m.id,sdp:pc.localDescription?.sdp}));}catch{if(peers.current.get(m.client)?.id===m.id)peers.current.delete(m.client);pc.close();if(ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'videoError',client:m.client,id:m.id}));}
+        }
+      }catch{fail('Could not share the ATEM video.');}};
+      ws.onclose=()=>fail('Video sharing disconnected.');ws.onerror=()=>fail('Could not connect to the video service.');
+    }catch(e){fail(e instanceof Error?e.message:'Could not share the ATEM video.');}
+  }
+  return <div className="atem-publisher"><p>On the Mini PC, share its ATEM USB camera so signed-in ATEM viewers can watch it.</p><video ref={local} autoPlay muted playsInline aria-label="ATEM video being shared" hidden={state==='idle'}/><button onClick={state==='idle'?()=>void share():stop}>{state==='idle'?'Share video from this computer':state==='connecting'?'Stop connecting':'Stop sharing video'}</button>{state==='sharing'&&<p>Sharing from this computer. Keep this page open.</p>}{error&&<p role="alert">{error}</p>}</div>;
+}
+function VideoMonitor({admin}:{admin:boolean}) {
+  const video=useRef<HTMLVideoElement>(null),peer=useRef<RTCPeerConnection|null>(null),socket=useRef<WebSocket|null>(null),timer=useRef(0),renew=useRef(0),generation=useRef(0);
+  const [state,setState]=useState<'idle'|'connecting'|'live'>('idle'),[error,setError]=useState('');
+  const release=()=>{generation.current++;window.clearTimeout(timer.current);window.clearTimeout(renew.current);if(socket.current?.readyState===WebSocket.OPEN)socket.current.send(JSON.stringify({type:'videoStop'}));socket.current?.close();socket.current=null;peer.current?.close();peer.current=null;if(video.current)video.current.srcObject=null;};
+  const stop=()=>{release();setState('idle');};
+  useEffect(()=>()=>release(),[]);
+  async function connect(){
+    release();const run=generation.current,id=crypto.randomUUID();setError('');setState('connecting');
+    const fail=(message:string)=>{if(generation.current!==run)return;release();setState('idle');setError(message);};
+    try {
+      if(!window.RTCPeerConnection)throw Error('This browser does not support live video.');
+      const info=await api({});if(generation.current!==run)return;
+      const pc=peer.current=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
+      pc.addTransceiver('video',{direction:'recvonly'});
+      pc.ontrack=event=>{if(generation.current!==run)return;if(video.current)video.current.srcObject=event.streams[0]||new MediaStream([event.track]);};
+      pc.onconnectionstatechange=()=>{if(generation.current!==run)return;if(pc.connectionState==='connected'){setState('live');window.clearTimeout(timer.current);}else if(pc.connectionState==='failed')fail('Could not connect to the Mini PC video. Check that both devices can reach each other and try again.');};
+      const ws=socket.current=new WebSocket(info.url);let offered=false;
+      timer.current=window.setTimeout(()=>fail('The Mini PC video did not connect. Check its USB camera and network, then try again.'),25000);
+      ws.onmessage=async event=>{if(generation.current!==run)return;try{const m=JSON.parse(event.data);
+        if(m.type==='challenge'){const x=await api({nonce:m.nonce});if(generation.current===run&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'auth',ticket:x.ticket}));}
+        if(m.type==='ready'){
+          window.clearTimeout(renew.current);renew.current=window.setTimeout(async()=>{try{const x=await api({nonce:m.nonce});if(generation.current===run&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'auth',ticket:x.ticket}));}catch{fail('Your video session expired.');}},45000);
+          if(!offered){offered=true;await pc.setLocalDescription(await pc.createOffer());await new Promise<void>(resolve=>{if(pc.iceGatheringState==='complete')return resolve();const done=()=>{if(pc.iceGatheringState==='complete'){pc.removeEventListener('icegatheringstatechange',done);resolve();}};pc.addEventListener('icegatheringstatechange',done);window.setTimeout(()=>{pc.removeEventListener('icegatheringstatechange',done);resolve();},4000);});if(generation.current===run&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'videoOffer',id,sdp:pc.localDescription?.sdp}));}
+        }
+        if(m.type==='videoAnswer'&&m.id===id)await pc.setRemoteDescription({type:'answer',sdp:m.sdp});
+        if(m.type==='videoError'&&m.id===id)fail(m.message||'Mini PC video unavailable.');
+        if(m.type==='offline')fail('The Mini PC video bridge is offline.');
+      }catch{fail('Could not start the video connection.');}};
+      ws.onclose=()=>fail('The Mini PC video connection closed.');ws.onerror=()=>fail('Could not connect to the video service.');
+    } catch(e){fail(e instanceof Error?e.message:'Could not open the video monitor.');}
+  }
+  return <details className="atem-monitor" onToggle={e=>{if(!e.currentTarget.open&&state!=='idle')stop();}}><summary>Video monitor <span>{state==='live'?'Live from Mini PC':state==='connecting'?'Connecting…':'View the Mini PC feed'}</span></summary><div className="atem-monitor-body"><video ref={video} autoPlay muted playsInline aria-label="Live ATEM video from the Mini PC"/><div><p>Watch the ATEM USB video connected to the Mini PC. The picture follows the output selected on the switcher.</p><button onClick={state==='idle'?()=>void connect():stop}>{state==='idle'?'Watch live video':'Stop video'}</button>{state==='connecting'&&<p>Connecting to the Mini PC…</p>}{error&&<p role="alert">{error}</p>}{admin&&<VideoPublisher/>}</div></div></details>;
 }
 function VerticalLevel({value,commit,label,disabled=false}:{value:number;commit:(n:number)=>void;label:string;disabled?:boolean}) {
   const [draft,setDraft]=useState(value),dragging=useRef(false);useEffect(()=>{if(!dragging.current)setDraft(value);},[value]);
@@ -77,7 +135,7 @@ function AtemPage(){
     <nav className="atem-tabs" aria-label="ATEM controls">{nav.map(n=><button key={n} aria-current={n===tab?'page':undefined} onClick={()=>setTab(n)}>{n}</button>)}</nav>
     {result&&<p className="atem-result" role="status">{result}</p>}
     {!d?<section className="atem-panel"><h2>Waiting for the switcher</h2><p>The bridge connects to the ATEM on the IAC network.</p></section>:<>
-    {tab==='Switcher'&&<><VideoMonitor/><div className="atem-console">
+    {tab==='Switcher'&&<><VideoMonitor admin={admin}/><div className="atem-console">
       <div className="atem-console-title"><span>ATEM Software Control</span><small>ATEM MINI EXTREME</small></div>
       <div className="atem-console-grid"><div className="atem-console-buses">
         {([['Program',d.program,'program'],['Preview',d.preview,'preview']] as const).map(([label,selected,action])=><section className="atem-bus" key={label}><h2>{label} <span>{sourceName(selected)}</span></h2><div className="atem-button-well">{[...cams,...otherSources].map(i=><button key={i.id} className={'atem-hardware '+(selected===i.id?action:'')} disabled={!can('switch')} aria-label={label+' '+i.name} title={i.name} onClick={()=>command({action,source:i.id})}>{i.short||i.name}</button>)}</div></section>)}
