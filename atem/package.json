@@ -1,9 +1,0 @@
-{
-  "name": "iac-atem-bridge",
-  "version": "1.0.0",
-  "private": true,
-  "description": "IAC ATEM Mini Extreme network bridge",
-  "dependencies": {
-    "atem-connection": "3.11.1"
-  }
-}
