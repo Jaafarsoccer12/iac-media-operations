@@ -7,3 +7,5 @@ Cloudflare Workers Builds must provide `IAC_RECOVERY_KEY` as a **secret build va
 The build unpacks the recovered app into `.recovery/`, builds the mixer bundle, and produces the merged Worker and assets. It preserves the existing Durable Object binding and daily schedule. The encrypted historical bundle is an interim recovery artifact, not a substitute for the original editable project.
 
 The local mixer bridge files are `mixer/control.mjs`, `mixer/device.mjs`, and `mixer/service.mjs`; they run on the IAC network and must be updated separately from the website. No credentials or mixer settings belong in this repository.
+
+The separate ATEM bridge is documented in `atem/README.md`. It uses its own authenticated Durable Object instance and permission grants; changes to the website do not automatically update that local bridge.
