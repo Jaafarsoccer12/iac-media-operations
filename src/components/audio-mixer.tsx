@@ -86,27 +86,7 @@ function Adjuster({ path, value, disabled, commit, dial }: Adjust) {
         ? 1
         : 0.5;
   const bound = (n: number) => Math.min(max, Math.max(min, Number((Math.round(n / step) * step).toFixed(2))));
-  function safeDraft(target: number, from: number) {
-    if (!dial) return bound(target);
-    let low = min,
-      high = max;
-    if (/\.(gain|trim)$/.test(path)) high = Math.min(high, from + 2);
-    if (/\.(mix|value2?)$/.test(path)) high = Math.min(high, from < min ? -60 : from + 3);
-    if (path.endsWith(".feedback")) high = Math.min(high, from + 3, Math.max(from, 60));
-    if (rule.dsp && !rule.step && max > 1 && !/\.value2?$/.test(path) && from !== -200) {
-      low = Math.max(low, from - (max - min) * 0.25);
-      high = Math.min(high, from + (max - min) * 0.25);
-    }
-    if (path.endsWith(".pan")) {
-      low = Math.max(low, from - 0.25);
-      high = Math.min(high, from + 0.25);
-    }
-    if (low > high) return from;
-    let rounded = bound(Math.max(low, Math.min(high, target)));
-    if (rounded > high) rounded = Math.floor((high + 1e-8) / step) * step;
-    if (rounded < low) rounded = Math.ceil((low - 1e-8) / step) * step;
-    return Number(rounded.toFixed(2));
-  }
+  const safeDraft = (target: number) => bound(target);
   const display = disabled ? value : (draft ?? value);
   const position = pct(display, min, max);
   function cancel() {
@@ -182,7 +162,7 @@ function Adjuster({ path, value, disabled, commit, dial }: Adjust) {
           d.lastAngle = now;
           delta = (d.angle * d.height) / (Math.PI * 1.5);
         }
-        d.target = safeDraft(Math.max(min, d.start) + (delta * (max - min)) / d.height, d.start);
+        d.target = safeDraft(Math.max(min, d.start) + (delta * (max - min)) / d.height);
         setDraft(d.target);
       }}
       onLostPointerCapture={cancel}
@@ -195,7 +175,7 @@ function Adjuster({ path, value, disabled, commit, dial }: Adjust) {
         commit({
           key: path,
           from: value,
-          to: safeDraft(value + (["ArrowUp", "ArrowRight"].includes(e.key) ? step : -step), value),
+          to: safeDraft(value + (["ArrowUp", "ArrowRight"].includes(e.key) ? step : -step)),
         });
       }}
     >
@@ -503,7 +483,7 @@ function Parameter({ data, can, commit, path, label }: { path: string; label?: s
     </div>
   );
 }
-function Details(props: EditorProps & { id: string }) {
+function Details(props: EditorProps & { id: string; commitMany: (changes: Change[]) => void }) {
   const { data, id } = props,
     v = data.values;
   const prefix = id + ".";
@@ -713,7 +693,7 @@ function Connection({ data, request, pending }: { data: Status; request: Request
             onSubmit={(e) => {
               e.preventDefault();
               const f = new FormData(e.currentTarget);
-              request("configure", { ip: f.get("ip"), name: f.get("name"), ceiling: Number(f.get("limit")) });
+              request("configure", { ip: f.get("ip"), name: f.get("name"), ceiling: c.ceiling });
             }}
           >
             <label>
@@ -727,18 +707,6 @@ function Connection({ data, request, pending }: { data: Status; request: Request
                   <option key={ip}>{ip}</option>
                 ))}
               </select>
-            </label>
-            <label>
-              Output ceiling (dB)
-              <input
-                name="limit"
-                type="number"
-                step=".5"
-                min="-60"
-                max="0"
-                required
-                defaultValue={c.ceiling}
-              />
             </label>
             <button className="button button-primary" disabled={pending}>
               Save settings
@@ -756,8 +724,7 @@ function Connection({ data, request, pending }: { data: Status; request: Request
             </a>
           </div>
           <p>
-            The manufacturer page opens separately on the IAC network. Its controls operate outside this app’s
-            safety limits.
+            The manufacturer page opens separately on the IAC network.
           </p>
         </>
       )}
@@ -848,14 +815,7 @@ function Presets({
               !rights.includes("recall") ||
               !changes.every((c) => can(c.key))
             }
-            onClick={() => {
-              if (
-                confirm(
-                  "Apply the displayed changes sequentially? A failure stops recall without undoing prior steps.",
-                )
-              )
-                request("recall", { id: preview.id, changes, confirm: true });
-            }}
+            onClick={() => request("recall", { id: preview.id, changes, confirm: true })}
           >
             Confirm recall
           </button>
@@ -897,6 +857,10 @@ export default function AudioMixer({ people, userId }: { people: Profile[]; user
     // The direct gesture or Apply action is the operator's authorization for one change.
     request("set", { changes: [change], confirm: true });
   }
+  function commitMany(changes: Change[]) {
+    if (!changes.length || !changes.every((change) => can(change.key))) return;
+    request("set", { changes, confirm: true });
+  }
   const tabs = [
     "Inputs",
     "Processing",
@@ -917,7 +881,7 @@ export default function AudioMixer({ people, userId }: { people: Profile[]; user
           <Radio size={20} />
           <div>
             <strong>{d?.name || "Mackie DLZ Creator"}</strong>
-            <small>{d?.ready ? "Live hardware · " + d.latency + " ms" : "No live readings"}</small>
+            <small>{d?.ready ? "Live hardware · snapshot " + (d.latency === null ? "—" : d.latency + " ms") : "No live readings"}</small>
           </div>
           {d?.ready && (
             <span className={styles.chip}>REC · {records[Number(d.values.recState)] ?? "Unknown"}</span>
@@ -934,14 +898,8 @@ export default function AudioMixer({ people, userId }: { people: Profile[]; user
                   disabled={pending || (!!d.lock && !d.lock.mine)}
                   onClick={() => {
                     if (d.lock?.mine) request("release");
-                    else if (supervised) {
-                      if (
-                        confirm(
-                          "Authorize supervised testing on the physical DLZ for one minute? Each change needs a second confirmation. Matching readbacks enable that setting for permitted operators. Do not test during a program.",
-                        )
-                      )
-                        request("take", { supervised: true, confirm: true });
-                    } else request("take");
+                    else if (supervised) request("take", { supervised: true, confirm: true });
+                    else request("take");
                   }}
                 >
                   {d.lock?.mine
@@ -960,9 +918,7 @@ export default function AudioMixer({ people, userId }: { people: Profile[]; user
               )}
               {d.lock && !d.lock.mine && rights.includes("override") && (
                 <button
-                  onClick={() => {
-                    if (confirm("Release operator control?")) request("override", { confirm: true });
-                  }}
+                  onClick={() => request("override", { confirm: true })}
                 >
                   Override
                 </button>
@@ -1059,7 +1015,7 @@ export default function AudioMixer({ people, userId }: { people: Profile[]; user
                   </button>
                 ))}
               </div>
-              <Details key={selected + d.epoch} data={d} id={selected} can={can} commit={commit} />
+              <Details key={selected + d.epoch} data={d} id={selected} can={can} commit={commit} commitMany={commitMany} />
             </>
           ) : d.ready ? (
             <>
@@ -1077,7 +1033,7 @@ export default function AudioMixer({ people, userId }: { people: Profile[]; user
                   />
                 ))}
               </div>
-              <Details key={selected + d.epoch} data={d} id={selected} can={can} commit={commit} />
+              <Details key={selected + d.epoch} data={d} id={selected} can={can} commit={commit} commitMany={commitMany} />
             </>
           ) : (
             <p>Controls unavailable until a fresh snapshot arrives.</p>

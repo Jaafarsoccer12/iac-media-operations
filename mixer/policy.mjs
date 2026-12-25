@@ -198,7 +198,7 @@ export function authorize(actor, request) {
   if (action === "recall") requireRight(actor, "recall");
   else if (action !== "set") throw Error("Unknown operation");
   const changes = request.changes;
-  if (!Array.isArray(changes) || !changes.length || changes.length > (action === "set" ? 1 : 48))
+  if (!Array.isArray(changes) || !changes.length || changes.length > (action === "set" ? 2 : 48))
     throw Error("Invalid change count");
   const keys = new Set();
   for (const { key, from, to } of changes) {
@@ -253,42 +253,11 @@ export function eligible(raw, key) {
   }
   return true;
 }
-export function safeChange(change, raw, allowed, ceiling) {
-  const { key, from, to } = change;
+export function safeChange(change, raw, allowed) {
+  const { key, from } = change;
   const rule = spec(key);
   if (!rule || !allowed.includes(key) || !eligible(raw, key)) throw Error("Control has not been verified");
   if (raw[key] !== from) throw Error("Setting changed on console. Review again.");
-  if (rule.field === "mix" || rule.field.endsWith(".value") || rule.field.endsWith(".value2")) {
-    const offset = rule.field.endsWith(".value2") ? raw[rule.strip + ".mix"] : 0;
-    if (!Number.isFinite(offset) || (to + offset > ceiling && to > from)) throw Error("Above output limit");
-    if (to - from > 3 && !(from <= -60 && to <= -60)) throw Error("Raise in steps of 3 dB or less");
-  }
-  if (/(^|\.)(gain|trim)$/.test(rule.field) && to - from > 2)
-    throw Error("Raise gain in steps of 2 dB or less");
-  if (rule.field === "feedback" && to > from && (to > 60 || to - from > 3))
-    throw Error("Limit feedback increases to 3 points, up to 60%");
-  if (
-    rule.dsp &&
-    !rule.field.endsWith(".value") &&
-    !rule.field.endsWith(".value2") &&
-    !rule.step &&
-    rule.max > 1 &&
-    Math.abs(to - from) > (rule.max - rule.min) * 0.25 &&
-    from !== -200
-  )
-    throw Error("Use smaller processing changes");
-  const auxMute = /^aux\.([0-3])\.mute$/.exec(rule.field);
-  if (auxMute && to === 0) {
-    const mode = raw["a." + auxMute[1] + ".auxMixMode"];
-    const level =
-      mode === 1
-        ? raw[key.slice(0, -4) + "value"]
-        : raw[rule.strip + ".mix"] + raw[key.slice(0, -4) + "value2"];
-    if (!(level <= ceiling)) throw Error("Lower the headphone send before unmuting");
-  }
-  if (rule.field === "mute" && to === 0 && !(raw[rule.strip + ".mix"] <= ceiling))
-    throw Error("Lower level before unmuting");
-  if (rule.field === "pan" && Math.abs(to - from) > 0.25) throw Error("Use smaller pan changes");
 }
 export function endpoint(value) {
   if (

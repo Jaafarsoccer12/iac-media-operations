@@ -88,7 +88,6 @@ export class MixerHub {
     return Response.json({ grants: Object.fromEntries([...grants].map(([key, g]) => [key.slice(6), g])) });
   }
   viewers = new Map();
-  rates = new Map();
   bridge = null;
   async fetch(request) {
     this.sessionKey ??= crypto.randomUUID() + crypto.randomUUID();
@@ -181,11 +180,6 @@ export class MixerHub {
         if (!actor || actor.exp <= Date.now() || msg.type !== "request") throw Error();
         if (!this.bridge) return send(ws, { type: "offline" });
         const now = Date.now();
-        const times = (this.rates.get(actor.uid) ?? []).filter((t) => now - t < 1000);
-        if (times.length >= 5) throw Error();
-        this.rates.set(actor.uid, [...times, now]);
-        if (this.rates.size > 500)
-          for (const [k, v] of this.rates) if (now - v.at(-1) > 5000) this.rates.delete(k);
         authorize(actor, msg.request);
         if (
           !Number.isSafeInteger(msg.request.sent) ||

@@ -11,6 +11,7 @@ type GraphProps = {
   kind: string;
   can: (key: string) => boolean;
   commit: (change: Change) => void;
+  commitMany: (changes: Change[]) => void;
 };
 type Point = {
   name: string;
@@ -29,8 +30,7 @@ type Drag = {
   point: Point;
   fromX?: number;
   fromY?: number;
-  axis?: "x" | "y";
-  target?: number;
+  targets?: { key: string; value: number }[];
 };
 const left = 40,
   right = 700,
@@ -50,16 +50,16 @@ function pathFrom(fn: (x: number) => number) {
     return (i ? "L" : "M") + x.toFixed(1) + " " + clamp(fn(x), top, bottom).toFixed(1);
   }).join(" ");
 }
-export function ProcessorGraph({ data, id, kind, can, commit }: GraphProps) {
+export function ProcessorGraph({ data, id, kind, can, commit, commitMany }: GraphProps) {
   const svg = useRef<SVGSVGElement>(null),
     drag = useRef<Drag | null>(null);
-  const [draft, setDraft] = useState<{ key: string; value: number } | null>(null);
+  const [draft, setDraft] = useState<{ key: string; value: number }[] | null>(null);
   const original = (field: string) => {
     const v = data.values[id + "." + field];
     return typeof v === "number" && Number.isFinite(v) ? v : undefined;
   };
   const value = (field: string, fallback: number) =>
-    draft?.key === id + "." + field ? draft.value : (original(field) ?? fallback);
+    draft?.find((entry) => entry.key === id + "." + field)?.value ?? original(field) ?? fallback;
   const key = (field: string) => id + "." + field;
   const points: Point[] = [];
   const isFreq = kind === "eq" || kind === "eq.hp" || kind === "ds";
@@ -215,27 +215,29 @@ export function ProcessorGraph({ data, id, kind, can, commit }: GraphProps) {
     if (!d || d.id !== e.pointerId || !rect) return;
     const dx = ((e.clientX - d.x) * 720) / rect.width,
       dy = ((e.clientY - d.y) * 240) / rect.height;
-    if (!d.axis && Math.hypot(e.clientX - d.x, e.clientY - d.y) < 4) return;
-    if (!d.axis)
-      d.axis =
-        d.point.xKey && d.point.yKey ? (Math.abs(dx) > Math.abs(dy) ? "x" : "y") : d.point.xKey ? "x" : "y";
-    const path = d.axis === "x" ? d.point.xKey : d.point.yKey;
-    if (!path || !can(path)) return;
-    const v = nextValue(d, d.axis, dx, dy);
-    if (v) {
-      d.target = v.value;
-      setDraft(v);
+    if (!d.targets && Math.hypot(e.clientX - d.x, e.clientY - d.y) < 4) return;
+    const targets: { key: string; value: number }[] = [];
+    for (const axis of ["x", "y"] as const) {
+      const path = axis === "x" ? d.point.xKey : d.point.yKey;
+      if (!path || !can(path)) continue;
+      const v = nextValue(d, axis, dx, dy);
+      if (v) targets.push(v);
     }
+    d.targets = targets;
+    setDraft(targets);
   }
   function finish(e: PointerEvent<SVGGElement>) {
     const d = drag.current;
     if (!d || d.id !== e.pointerId) return;
     drag.current = null;
     setDraft(null);
-    const path = d.axis === "x" ? d.point.xKey : d.point.yKey,
-      from = d.axis === "x" ? d.fromX : d.fromY;
-    if (path && from !== undefined && d.target !== undefined && d.target !== from && can(path))
-      commit({ key: path, from, to: d.target });
+    const changes: Change[] = [];
+    for (const target of d.targets ?? []) {
+      const from = target.key === d.point.xKey ? d.fromX : d.fromY;
+      if (from !== undefined && target.value !== from && can(target.key))
+        changes.push({ key: target.key, from, to: target.value });
+    }
+    if (changes.length) commitMany(changes);
   }
   function keyboard(e: KeyboardEvent<SVGGElement>, p: Point) {
     const axis = ["ArrowLeft", "ArrowRight"].includes(e.key)
@@ -397,8 +399,8 @@ export function ProcessorGraph({ data, id, kind, can, commit }: GraphProps) {
       </svg>
       <small>
         {draft
-          ? "Preview · " + draft.key.split(".").slice(2).join(" ") + " " + display(draft.value)
-          : "Horizontal and vertical movements adjust one setting at a time. Use the fields below for precise values."}
+          ? "Preview · " + draft.map((entry) => entry.key.split(".").slice(2).join(" ") + " " + display(entry.value)).join(" · ")
+          : "Drag horizontally and vertically together to adjust both settings. Use the fields below for precise values."}
       </small>
     </div>
   );

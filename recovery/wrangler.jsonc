@@ -1,0 +1,13 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "iac-media-team",
+  "main": "./worker.mjs",
+  "durable_objects": { "bindings": [{ "name": "IAC_MIXER", "class_name": "MixerHub" }] },
+  "migrations": [{ "tag": "iac-dlz-v1", "new_sqlite_classes": ["MixerHub"] }],
+  "compatibility_date": "2026-10-31",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "triggers": { "crons": ["0 12 * * *"] },
+  "routes": [{ "pattern": "media.imamalicenter.org", "custom_domain": true }],
+  "assets": { "directory": "../.recovery/merged-public", "binding": "ASSETS", "run_worker_first": true }
+}

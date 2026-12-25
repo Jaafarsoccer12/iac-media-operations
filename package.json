@@ -6,9 +6,9 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "cloudflare:build": "opennextjs-cloudflare build",
+    "cloudflare:build": "node recovery/prepare.mjs && node recovery/build.mjs",
     "cloudflare:preview": "opennextjs-cloudflare build && opennextjs-cloudflare preview",
-    "cloudflare:deploy": "opennextjs-cloudflare build && opennextjs-cloudflare deploy -- --keep-vars",
+    "cloudflare:deploy": "npm run cloudflare:build && wrangler deploy --config recovery/wrangler.jsonc --keep-vars",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "node --test"
@@ -33,6 +33,7 @@
     "@types/react-dom": "19.2.2",
     "eslint": "9.39.1",
     "eslint-config-next": "16.4.3",
+    "esbuild": "0.28.2",
     "typescript": "5.9.3",
     "wrangler": "^4.156.0"
   },
