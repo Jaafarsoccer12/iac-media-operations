@@ -1,6 +1,7 @@
 import { authorize, effective, allowedKey, validateGrant } from "./policy.mjs";
 import { sign, verify } from "./ticket.mjs";
 import publicKey from "./monitor-public.json" with { type: "json" };
+import { AtemHub } from "../atem/hub.mjs";
 
 async function authenticateDevice(ticket, nonce) {
   const key = await crypto.subtle.importKey("jwk", publicKey, { name: "ECDSA", namedCurve: "P-256" }, false, [
@@ -48,6 +49,7 @@ function send(ws, data) {
 export class MixerHub {
   constructor(ctx) {
     this.storage = ctx.storage;
+    this.atem = new AtemHub(ctx);
   }
   async access(user) {
     user.grant = await this.storage.get("grant:" + user.uid);
@@ -90,6 +92,8 @@ export class MixerHub {
   viewers = new Map();
   bridge = null;
   async fetch(request) {
+    const requestPath = new URL(request.url).pathname;
+    if (requestPath.startsWith("/atem/") || requestPath.startsWith("/api/atem/")) return this.atem.fetch(request);
     this.sessionKey ??= crypto.randomUUID() + crypto.randomUUID();
     const path = new URL(request.url).pathname;
     if (request.method === "POST" && path === "/manage") return this.manage(await request.json());
